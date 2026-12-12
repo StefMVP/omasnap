@@ -33,6 +33,7 @@ class QWheelEvent;
 class QPainter;
 
 class InlineTextEdit;
+class MonitorVeil;
 class ShortcutGuide;
 class ScrollCapturePanel;
 class PinSnapshotFile;
@@ -71,6 +72,8 @@ public:
 signals:
   /** Emitted (GUI thread) after a background monitor capture finishes. */
   void captureReady(bool ok, const QString &error);
+  /** Emitted once the overlay/editor closes cleanly (used by --daemon). */
+  void sessionFinished();
 
 public:
   /**
@@ -355,6 +358,21 @@ public:
   /// The layer surface this editor lives on. The scroll state toggles its
   /// keyboard interactivity and input mask while the page underneath is live.
   void setLayerWindow(LayerShellQt::Window *layer) { layer_ = layer; }
+  /// Supplies the other monitors discovered at launch (and optional prefetched
+  /// Hyprland clients JSON) so secondary monitor veils launch without extra
+  /// hyprctl subprocesses.
+  void setOtherMonitors(QVector<MonitorInfo> monitors,
+                        QByteArray clientsJson = {});
+  /// Seeds the initial local cursor position (from Hyprland `j/cursorpos`)
+  /// before Wayland delivers the first `wl_pointer.enter`, so the first frame
+  /// highlights the right window and never misreads QCursor::pos()=(0,0) as an
+  /// out-of-bounds crossing onto a secondary monitor.
+  void setInitialGlobalCursor(const QPoint &globalPos);
+  /// Adapts pointer repaint coalescing to the screen's refresh rate (e.g. 4 ms
+  /// on 240 Hz instead of a fixed 16 ms / 60 Hz cap).
+  void syncRefreshRate(QScreen *screen);
+  /// Attaches a synthetic frozen veil for offscreen multi-monitor tests.
+  MonitorVeil *addMonitorVeilForTest(CaptureData capture);
   /// Whether the select phase is in scroll mode. Test accessor.
   [[nodiscard]] bool scrollModeForTest() const { return scrollMode_; }
   /// Hands a stitched image to the editor as the scroll panel would. Test hook.
@@ -930,6 +948,28 @@ private:
   bool captureStarted_ = false;
   bool firstPaintReported_ = false;
   CaptureMode pendingMode_ = CaptureMode::Region;
+  // Secondary monitors frozen after the initial monitor paints so moving the
+  // pointer to another display adapts seamlessly.
+  QVector<MonitorInfo> otherMonitors_;
+  QByteArray prefetchedClientsJson_;
+  QFutureWatcher<CaptureData> monitorsWatcher_;
+  QVector<MonitorVeil *> veils_;
+  QString pendingMonitor_;
+  bool monitorsOffered_ = false;
+  bool veilsReleased_ = false;
+  bool pointerSeen_ = false;
+  void adoptScreen(CaptureData capture);
+  void offerOtherMonitors();
+  MonitorVeil *newMonitorVeil(CaptureData capture);
+  void presentMonitorVeil(CaptureData capture);
+  [[nodiscard]] const MonitorVeil *monitorVeil(const QString &name) const;
+  [[nodiscard]] const MonitorVeil *monitorVeilAt(const QPointF &point) const;
+  [[nodiscard]] QString knownMonitorAt(const QPointF &point) const;
+  void followPointerTo(QString name);
+  void retryMonitorMove();
+  void resumeMonitorMove();
+  void moveToMonitor(CaptureData capture);
+  void releaseMonitorVeils();
   // Background render for --pin.
   /// Path on success, empty + error set on failure. The render and the PNG
   /// write and process launch happen in the worker; the GUI only handles

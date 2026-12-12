@@ -12,6 +12,8 @@
 
 #include <QBuffer>
 #include <QCoreApplication>
+#include <QDBusConnection>
+#include <QDBusMessage>
 #include <QDateTime>
 #include <QDeadlineTimer>
 #include <QDir>
@@ -44,10 +46,14 @@
 #include <utility>
 #include <cerrno>
 #include <cmath>
+#include <cstring>
 #include <fcntl.h>
 #include <numbers>
+#include <poll.h>
 #include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 /// Mat a Framed canvas keeps beyond a layer that outgrew the normal frame.
@@ -458,8 +464,140 @@ QString screenshotTargetPath(QString &error, const QString &appSlug) {
   return path;
 }
 
-bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
-                  QString &error) {
+bool canUseHyprlandSocket() {
+  if (!qEnvironmentVariableIsEmpty("OMASNAP_TEST_CAPTURE"))
+    return false;
+  const QString sig = qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE");
+  const QString runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
+  if (sig.isEmpty() || runtime.isEmpty())
+    return false;
+  const QString hyprctl =
+      QStandardPaths::findExecutable(QStringLiteral("hyprctl"));
+  if (!hyprctl.isEmpty() && !hyprctl.startsWith(QStringLiteral("/usr/")) &&
+      !hyprctl.startsWith(QStringLiteral("/bin/")))
+    return false;
+  return true;
+}
+
+bool hyprlandSocketQuery(const QByteArray &command, QByteArray &output,
+                         int timeoutMs) {
+  output.clear();
+  if (!canUseHyprlandSocket())
+    return false;
+  const QString path =
+      QStringLiteral("%1/hypr/%2/.socket.sock")
+          .arg(qEnvironmentVariable("XDG_RUNTIME_DIR"),
+               qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE"));
+  const QByteArray encoded = QFile::encodeName(path);
+  sockaddr_un addr{};
+  if (encoded.isEmpty() ||
+      static_cast<std::size_t>(encoded.size()) >= sizeof(addr.sun_path))
+    return false;
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, encoded.constData(),
+              static_cast<std::size_t>(encoded.size()) + 1);
+
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0)
+    return false;
+  const auto closeFd = qScopeGuard([fd] { ::close(fd); });
+
+  const QDeadlineTimer deadline(timeoutMs);
+  if (::connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) !=
+      0) {
+    if (errno != EINPROGRESS)
+      return false;
+    pollfd pfd{fd, POLLOUT, 0};
+    const int rc =
+        ::poll(&pfd, 1, static_cast<int>(std::max<qint64>(1, deadline.remainingTime())));
+    int soError = 0;
+    socklen_t len = sizeof(soError);
+    if (rc <= 0 || ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) != 0 ||
+        soError != 0)
+      return false;
+  }
+
+  qsizetype written = 0;
+  while (written < command.size()) {
+    const ssize_t n =
+        ::write(fd, command.constData() + written,
+                static_cast<std::size_t>(command.size() - written));
+    if (n > 0) {
+      written += n;
+      continue;
+    }
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      const qint64 rem = deadline.remainingTime();
+      if (rem <= 0)
+        return false;
+      pollfd pfd{fd, POLLOUT, 0};
+      if (::poll(&pfd, 1, static_cast<int>(rem)) <= 0)
+        return false;
+      continue;
+    }
+    return false;
+  }
+
+  constexpr qsizetype kMaxReplyBytes = 16 * 1024 * 1024;
+  char buffer[65536];
+  for (;;) {
+    const ssize_t n = ::read(fd, buffer, sizeof(buffer));
+    if (n > 0) {
+      if (output.size() + n > kMaxReplyBytes)
+        return false;
+      output.append(buffer, static_cast<qsizetype>(n));
+      continue;
+    }
+    if (n == 0)
+      return !output.isEmpty();
+    if (errno == EINTR)
+      continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      const qint64 rem = deadline.remainingTime();
+      if (rem <= 0)
+        return false;
+      pollfd pfd{fd, POLLIN, 0};
+      const int rc = ::poll(&pfd, 1, static_cast<int>(rem));
+      if (rc <= 0)
+        return false;
+      continue;
+    }
+    return false;
+  }
+}
+
+MonitorInfo monitorFromJson(const QJsonObject &object) {
+  const qreal scale = object.value(QStringLiteral("scale")).toDouble(1.0);
+  const int rawWidth = object.value(QStringLiteral("width")).toInt();
+  const int rawHeight = object.value(QStringLiteral("height")).toInt();
+  const int transform = object.value(QStringLiteral("transform")).toInt();
+  int logicalWidth = qRound(rawWidth / std::max<qreal>(scale, 0.01));
+  int logicalHeight = qRound(rawHeight / std::max<qreal>(scale, 0.01));
+  if (transform == 1 || transform == 3 || transform == 5 || transform == 7)
+    std::swap(logicalWidth, logicalHeight);
+
+  MonitorInfo monitor;
+  monitor.name = object.value(QStringLiteral("name")).toString();
+  monitor.geometry = {object.value(QStringLiteral("x")).toInt(),
+                      object.value(QStringLiteral("y")).toInt(), logicalWidth,
+                      logicalHeight};
+  monitor.pixelSize = {rawWidth, rawHeight};
+  monitor.scale = scale;
+  monitor.workspaceId = object.value(QStringLiteral("activeWorkspace"))
+                            .toObject()
+                            .value(QStringLiteral("id"))
+                            .toInt();
+  return monitor;
+}
+
+bool usableMonitor(const MonitorInfo &monitor) {
+  return !monitor.name.isEmpty() && !monitor.geometry.size().isEmpty();
+}
+
+bool parseAllMonitors(const QByteArray &json, QVector<MonitorInfo> &monitors,
+                      QString &focusedName, QString &error) {
   QJsonParseError parseError;
   const QJsonDocument document = QJsonDocument::fromJson(json, &parseError);
   if (parseError.error != QJsonParseError::NoError || !document.isArray()) {
@@ -467,36 +605,22 @@ bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
                 .arg(parseError.errorString());
     return false;
   }
-
+  monitors.clear();
+  focusedName.clear();
   for (const QJsonValue value : document.array()) {
     const QJsonObject object = value.toObject();
-    if (!object.value(QStringLiteral("focused")).toBool())
+    MonitorInfo monitor = monitorFromJson(object);
+    if (!usableMonitor(monitor))
       continue;
-
-    const qreal scale = object.value(QStringLiteral("scale")).toDouble(1.0);
-    const int rawWidth = object.value(QStringLiteral("width")).toInt();
-    const int rawHeight = object.value(QStringLiteral("height")).toInt();
-    const int transform = object.value(QStringLiteral("transform")).toInt();
-    int logicalWidth = qRound(rawWidth / std::max<qreal>(scale, 0.01));
-    int logicalHeight = qRound(rawHeight / std::max<qreal>(scale, 0.01));
-    if (transform == 1 || transform == 3 || transform == 5 || transform == 7)
-      std::swap(logicalWidth, logicalHeight);
-
-    monitor.name = object.value(QStringLiteral("name")).toString();
-    monitor.geometry = {object.value(QStringLiteral("x")).toInt(),
-                        object.value(QStringLiteral("y")).toInt(), logicalWidth,
-                        logicalHeight};
-    monitor.pixelSize = {rawWidth, rawHeight};
-    monitor.scale = scale;
-    monitor.workspaceId = object.value(QStringLiteral("activeWorkspace"))
-                              .toObject()
-                              .value(QStringLiteral("id"))
-                              .toInt();
-    return !monitor.name.isEmpty() && logicalWidth > 0 && logicalHeight > 0;
+    if (object.value(QStringLiteral("focused")).toBool())
+      focusedName = monitor.name;
+    monitors.push_back(std::move(monitor));
   }
-
-  error = QStringLiteral("Hyprland did not report a focused monitor");
-  return false;
+  if (monitors.isEmpty()) {
+    error = QStringLiteral("Hyprland did not report any active monitors");
+    return false;
+  }
+  return true;
 }
 
 QVector<WindowTarget> parseWindows(const QByteArray &json,
@@ -1367,23 +1491,97 @@ void paintCaptureImageShadow(QPainter &painter, const QRectF &imageRect,
   painter.restore();
 }
 
-bool probeFocusedMonitor(MonitorInfo &monitor, QString &error, int timeoutMs) {
+bool probeMonitors(QVector<MonitorInfo> &allMonitors, QString &focusedName,
+                   QString &error, int timeoutMs) {
   StartupTimingScope timing("hyprctl monitors + parse");
-  const ProcessResult monitors =
-      runProcess(QStringLiteral("hyprctl"),
-                 {QStringLiteral("monitors"), QStringLiteral("-j")}, {},
-                 timeoutMs);
-  if (!monitors.finished || monitors.exitCode != 0 ||
-      !parseMonitor(monitors.output, monitor, error)) {
-    if (error.isEmpty())
+  QByteArray raw;
+  if (!hyprlandSocketQuery(QByteArrayLiteral("j/monitors"), raw, timeoutMs)) {
+    const ProcessResult monitors =
+        runProcess(QStringLiteral("hyprctl"),
+                   {QStringLiteral("monitors"), QStringLiteral("-j")}, {},
+                   timeoutMs);
+    if (!monitors.finished || monitors.exitCode != 0) {
       error = QString::fromUtf8(monitors.error).trimmed();
-    return false;
+      return false;
+    }
+    raw = monitors.output;
   }
+  return parseAllMonitors(raw, allMonitors, focusedName, error);
+}
+
+bool probeFocusedMonitor(MonitorInfo &monitor, QString &error, int timeoutMs) {
+  QVector<MonitorInfo> all;
+  QString focusedName;
+  if (!probeMonitors(all, focusedName, error, timeoutMs))
+    return false;
+  for (const MonitorInfo &candidate : all) {
+    if (candidate.name == focusedName) {
+      monitor = candidate;
+      return true;
+    }
+  }
+  error = QStringLiteral("Hyprland did not report a focused monitor");
+  return false;
+}
+
+bool probeCursorPosition(QPoint &pos, int timeoutMs) {
+  QByteArray json;
+  if (!hyprlandSocketQuery(QByteArrayLiteral("j/cursorpos"), json, timeoutMs))
+    return false;
+  const QJsonDocument doc = QJsonDocument::fromJson(json);
+  if (!doc.isObject())
+    return false;
+  const QJsonObject obj = doc.object();
+  if (!obj.contains(QStringLiteral("x")) || !obj.contains(QStringLiteral("y")))
+    return false;
+  pos = {obj.value(QStringLiteral("x")).toInt(),
+         obj.value(QStringLiteral("y")).toInt()};
   return true;
 }
 
+bool probeTargetMonitor(MonitorInfo &target, QVector<MonitorInfo> &allMonitors,
+                        QString &error, bool preferCursor, int timeoutMs,
+                        QPoint *cursorOut) {
+  QString focusedName;
+  if (!probeMonitors(allMonitors, focusedName, error, timeoutMs))
+    return false;
+  QPoint cursor;
+  const bool haveCursor = probeCursorPosition(cursor, std::min(timeoutMs, 500));
+  if (haveCursor && cursorOut)
+    *cursorOut = cursor;
+  if (preferCursor && haveCursor && allMonitors.size() > 1) {
+    for (const MonitorInfo &candidate : allMonitors) {
+      if (candidate.geometry.contains(cursor)) {
+        target = candidate;
+        return true;
+      }
+    }
+  }
+  for (const MonitorInfo &candidate : allMonitors) {
+    if (candidate.name == focusedName) {
+      target = candidate;
+      return true;
+    }
+  }
+  target = allMonitors.constFirst();
+  return true;
+}
+
+QByteArray fetchClientsJson(int timeoutMs) {
+  QByteArray raw;
+  if (hyprlandSocketQuery(QByteArrayLiteral("j/clients"), raw, timeoutMs))
+    return raw;
+  const ProcessResult clients =
+      runProcess(QStringLiteral("hyprctl"),
+                 {QStringLiteral("clients"), QStringLiteral("-j")}, {},
+                 timeoutMs);
+  return clients.finished && clients.exitCode == 0 ? clients.output
+                                                   : QByteArray{};
+}
+
 bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
-                          bool includeWindows, QString &error) {
+                          bool includeWindows, QString &error,
+                          const QByteArray *prefetchedClientsJson) {
   StartupTimingScope timing("monitor pixels + window discovery");
   capture.monitor = monitor;
   capture.preserveSourceResolution = false;
@@ -1393,8 +1591,11 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
     return false;
   }
 
-  // Window discovery is independent of the screen grab, so let the hyprctl
-  // round trip overlap the in-process output capture.
+  // Prefer direct socket or prefetched clients JSON (~0.2 ms) over spawning
+  // `hyprctl clients -j`. Keep the overlapped subprocess path for test mocks.
+  QByteArray clientsData;
+  const bool useSocketClients =
+      includeWindows && !prefetchedClientsJson && canUseHyprlandSocket();
   QProcess clients;
   const auto reapClients = qScopeGuard([&clients] {
     if (clients.state() != QProcess::NotRunning) {
@@ -1402,7 +1603,7 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
       clients.waitForFinished(1000);
     }
   });
-  if (includeWindows) {
+  if (includeWindows && !prefetchedClientsJson && !useSocketClients) {
     clients.setProcessChannelMode(QProcess::SeparateChannels);
     clients.start(QStringLiteral("hyprctl"),
                   {QStringLiteral("clients"), QStringLiteral("-j")});
@@ -1428,13 +1629,25 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
   capture.previewSize = geometry.size();
 
   if (includeWindows) {
-    if (!clients.waitForFinished(10000)) {
-      clients.kill();
-      clients.waitForFinished(1000);
-    } else if (clients.exitStatus() == QProcess::NormalExit &&
-               clients.exitCode() == 0) {
-      capture.windows =
-          parseWindows(clients.readAllStandardOutput(), capture.monitor);
+    if (prefetchedClientsJson) {
+      capture.windows = parseWindows(*prefetchedClientsJson, capture.monitor);
+    } else if (useSocketClients &&
+               hyprlandSocketQuery(QByteArrayLiteral("j/clients"), clientsData,
+                                   5000)) {
+      capture.windows = parseWindows(clientsData, capture.monitor);
+    } else {
+      if (useSocketClients) {
+        clientsData = fetchClientsJson(10000);
+        if (!clientsData.isEmpty())
+          capture.windows = parseWindows(clientsData, capture.monitor);
+      } else if (!clients.waitForFinished(10000)) {
+        clients.kill();
+        clients.waitForFinished(1000);
+      } else if (clients.exitStatus() == QProcess::NormalExit &&
+                 clients.exitCode() == 0) {
+        capture.windows =
+            parseWindows(clients.readAllStandardOutput(), capture.monitor);
+      }
     }
     startupTimingMark("hyprctl clients collected");
   }
@@ -1789,21 +2002,47 @@ bool quickOutput(QImage image, QuickOutputMode mode, QString &error,
   log.previewSize = logicalSize.isEmpty() ? image.size() : logicalSize;
   log.recentId = QUuid::createUuid().toString(QUuid::Id128);
   setPngLogicalSize(image, log.previewSize);
-  QString recentError;
-  if (!recordRecentSnap(image, log, image, recentError))
-    qWarning().noquote() << recentError;
+
+  // Encode PNG once in memory and reuse the exact bytes for clipboard, disk,
+  // and recent history instead of encoding the full monitor image twice.
+  QByteArray png;
+  {
+    StartupTimingScope timing("encode and save PNG");
+    QBuffer buffer(&png);
+    if (!buffer.open(QIODevice::WriteOnly) || !writePng(image, buffer)) {
+      error = QStringLiteral("Could not encode screenshot as PNG");
+      return false;
+    }
+  }
+
   if (mode == QuickOutputMode::Copy) {
-    if (!copyImageToClipboard(image, error))
+    if (!copyToWaylandClipboard(QStringLiteral("image/png"), png, error))
       return false;
     sendCaptureNotification(QStringLiteral("Screenshot copied to clipboard"));
+    QString recentError;
+    if (!recordRecentSnap(image, log, image, recentError, &png))
+      qWarning().noquote() << recentError;
     return true;
   }
+
   const QString path = temporarySnapshotPath();
-  if (path.isEmpty() || !saveTemporarySnapshot(image, path, error))
+  if (path.isEmpty()) {
+    error = QStringLiteral("Could not create private runtime directory");
     return false;
+  }
+  {
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly) ||
+        !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner) ||
+        file.write(png) != png.size() || !file.commit()) {
+      error = QStringLiteral("Could not save PNG: %1").arg(file.errorString());
+      return false;
+    }
+  }
 
   if (mode == QuickOutputMode::Both) {
-    if (!copyPngFileToClipboard(path, error)) {
+    if (!copyToWaylandClipboard(QStringLiteral("image/png"), png, error)) {
       QFile::remove(path);
       return false;
     }
@@ -1815,6 +2054,9 @@ bool quickOutput(QImage image, QuickOutputMode mode, QString &error,
                               ? QStringLiteral("Screenshot saved")
                               : QStringLiteral("Screenshot saved and copied"),
                           saved, log.recentId);
+  QString recentError;
+  if (!recordRecentSnap(image, log, image, recentError, &png))
+    qWarning().noquote() << recentError;
   return true;
 }
 
@@ -2790,9 +3032,67 @@ constexpr std::array<std::pair<const char *, const char *>, 4> kOmarchyText{{
     {"Edit", "capture.screenshotEdit"},
 }};
 
-/// Looks up the toast's wording with omarchy-i18n, all at once. English
-/// stays wherever a lookup fails or Omarchy has no entry and echoes the key.
+/// Looks up the toast's wording directly from Omarchy's JSON i18n catalog
+/// (avoiding 4 parallel bash+jq `omarchy-i18n` spawns), falling back to
+/// `omarchy-i18n` when the catalog path is unavailable.
 std::function<QString(const QString &)> omarchyText() {
+  const QString i18nBin =
+      QStandardPaths::findExecutable(QStringLiteral("omarchy-i18n"));
+  const bool systemI18n = i18nBin.isEmpty() ||
+                          i18nBin.startsWith(QStringLiteral("/usr/")) ||
+                          i18nBin.startsWith(QStringLiteral("/bin/"));
+  if (systemI18n) {
+    const auto loadCatalog = [](const QString &path) -> QJsonObject {
+      QFile file(path);
+      if (!file.open(QIODevice::ReadOnly))
+        return {};
+      const QJsonDocument doc = QJsonDocument::fromJson(file.read(256 * 1024));
+      return doc.isObject() ? doc.object() : QJsonObject{};
+    };
+
+    QString i18nRoot = qEnvironmentVariable("OMARCHY_PATH");
+    if (i18nRoot.isEmpty())
+      i18nRoot = QStringLiteral("/usr/share/omarchy");
+    i18nRoot = QDir(i18nRoot).filePath(QStringLiteral("default/i18n"));
+
+    QString langFile = qEnvironmentVariable("OMARCHY_LANGUAGE_FILE");
+    if (langFile.isEmpty())
+      langFile = QDir::home().filePath(QStringLiteral(".config/omarchy/language"));
+    QString lang = QStringLiteral("en");
+    {
+      QFile f(langFile);
+      if (f.open(QIODevice::ReadOnly)) {
+        const QString candidate = QString::fromUtf8(f.readLine(32)).trimmed();
+        static const QRegularExpression langRe(
+            QStringLiteral("^[a-z]{2,3}(-[A-Za-z]{2})?$"));
+        if (langRe.match(candidate).hasMatch() &&
+            QFile::exists(QDir(i18nRoot).filePath(
+                candidate + QStringLiteral("/cli.json"))))
+          lang = candidate;
+      }
+    }
+
+    const QJsonObject langObj =
+        loadCatalog(QDir(i18nRoot).filePath(lang + QStringLiteral("/cli.json")));
+    const QJsonObject enObj =
+        lang == QStringLiteral("en")
+            ? langObj
+            : loadCatalog(QDir(i18nRoot).filePath(QStringLiteral("en/cli.json")));
+
+    if (!langObj.isEmpty() || !enObj.isEmpty()) {
+      QHash<QString, QString> words;
+      for (const auto &[english, key] : kOmarchyText) {
+        const QString keyStr = QString::fromLatin1(key);
+        QString val = langObj.value(keyStr).toString();
+        if (val.isEmpty())
+          val = enObj.value(keyStr).toString();
+        if (!val.isEmpty() && val != keyStr)
+          words.insert(QString::fromLatin1(english), val);
+      }
+      return [words](const QString &english) { return words.value(english, english); };
+    }
+  }
+
   std::array<QProcess, kOmarchyText.size()> lookups;
   for (std::size_t index = 0; index < kOmarchyText.size(); ++index)
     lookups[index].start(QStringLiteral("omarchy-i18n"),
@@ -2811,6 +3111,79 @@ std::function<QString(const QString &)> omarchyText() {
       words.insert(QString::fromLatin1(kOmarchyText[index].first), word);
   }
   return [words](const QString &english) { return words.value(english, english); };
+}
+
+bool sendNotificationViaDbus(const QString &message, const QString &imagePath,
+                             const QString &recentId, bool toast,
+                             const std::function<QString(const QString &)> &text) {
+  QDBusConnection bus = QDBusConnection::sessionBus();
+  if (!bus.isConnected())
+    return false;
+  const auto word = [&](const QString &english) {
+    return toast && text ? text(english) : english;
+  };
+  const QString headline = word(message);
+  QString description;
+  QVariantMap hints;
+  hints.insert(QStringLiteral("urgency"), QVariant::fromValue<uchar>(0));
+  hints.insert(QStringLiteral("omarchy-glyph"), QStringLiteral(""));
+  int expireMs = toast ? 7000 : 4500;
+
+  if (!imagePath.isEmpty()) {
+    hints.insert(QStringLiteral("image-path"), imagePath);
+    QString omasnap = QDir(QCoreApplication::applicationDirPath())
+                          .filePath(QStringLiteral("omasnap"));
+    if (!QFileInfo::exists(omasnap))
+      omasnap = QStringLiteral("omasnap");
+    if (!toast) {
+      description = QStringLiteral("Click to edit");
+      const QJsonArray execArgv{
+          omasnap,
+          QUrl::fromLocalFile(imagePath).toString(QUrl::FullyEncoded)};
+      hints.insert(QStringLiteral("omarchy-exec-argv"),
+                   QString::fromUtf8(
+                       QJsonDocument(execArgv).toJson(QJsonDocument::Compact)));
+    } else {
+      const QSize size = QImageReader(imagePath).size();
+      const QFileInfo file(imagePath);
+      if (size.isValid() && file.exists()) {
+        const QLocale locale;
+        description = QStringLiteral("%1 × %2 · %3")
+                          .arg(locale.toString(size.width()),
+                               locale.toString(size.height()),
+                               locale.formattedDataSize(
+                                   file.size(), 1, QLocale::DataSizeSIFormat));
+      }
+      const QJsonArray openArgv{QStringLiteral("xdg-open"), imagePath};
+      QJsonArray editArgv{omasnap};
+      if (!recentId.isEmpty()) {
+        editArgv.append(QStringLiteral("--recent"));
+        editArgv.append(recentId);
+      }
+      editArgv.append(imagePath);
+      const QJsonArray actions{
+          QJsonObject{{QStringLiteral("label"), word(QStringLiteral("Open"))},
+                      {QStringLiteral("argv"), openArgv}},
+          QJsonObject{{QStringLiteral("label"), word(QStringLiteral("Edit"))},
+                      {QStringLiteral("argv"), editArgv}}};
+      hints.insert(QStringLiteral("omarchy-actions"),
+                   QString::fromUtf8(
+                       QJsonDocument(actions).toJson(QJsonDocument::Compact)));
+      hints.insert(QStringLiteral("omarchy-exec-argv"),
+                   QString::fromUtf8(
+                       QJsonDocument(openArgv).toJson(QJsonDocument::Compact)));
+    }
+  }
+
+  QDBusMessage call = QDBusMessage::createMethodCall(
+      QStringLiteral("org.freedesktop.Notifications"),
+      QStringLiteral("/org/freedesktop/Notifications"),
+      QStringLiteral("org.freedesktop.Notifications"),
+      QStringLiteral("Notify"));
+  call.setArguments({QStringLiteral("omasnap"), quint32(0), QString(), headline,
+                     description, QStringList{}, hints, expireMs});
+  const QDBusMessage reply = bus.call(call, QDBus::Block, 2000);
+  return reply.type() == QDBusMessage::ReplyMessage;
 }
 
 } // namespace
@@ -2873,9 +3246,21 @@ void sendCaptureNotification(
     const std::function<bool(const QString &, const QStringList &)> &launcher) {
   const QString program = QStringLiteral("omarchy-notification-send");
   const bool toast = notifySavedCaptures() && !imagePath.isEmpty();
-  const QStringList arguments = captureNotificationArguments(
-      message, imagePath, recentId, toast,
-      toast ? omarchyText() : std::function<QString(const QString &)>{});
+  const auto textFn =
+      toast ? omarchyText() : std::function<QString(const QString &)>{};
+  // Use in-process D-Bus directly (~0.3 ms vs ~27 ms for bash + 11x jq + busctl)
+  // unless a test provided a custom launcher or overrode omarchy-notification-send.
+  if (!launcher) {
+    const QString resolved = QStandardPaths::findExecutable(program);
+    const bool systemScript = resolved.isEmpty() ||
+                              resolved.startsWith(QStringLiteral("/usr/")) ||
+                              resolved.startsWith(QStringLiteral("/bin/"));
+    if (systemScript &&
+        sendNotificationViaDbus(message, imagePath, recentId, toast, textFn))
+      return;
+  }
+  const QStringList arguments =
+      captureNotificationArguments(message, imagePath, recentId, toast, textFn);
   if (!(launcher ? launcher(program, arguments)
                  : QProcess::startDetached(program, arguments)))
     qWarning("Could not start %s", qPrintable(program));

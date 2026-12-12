@@ -176,14 +176,37 @@ enum class AnnotationLayer { Redaction, Default };
 [[nodiscard]] bool probeFocusedMonitor(MonitorInfo &monitor, QString &error,
                                        int timeoutMs = 10000);
 /**
- * Captures the focused monitor's pixels onto the given monitor, and its window
- * list when `includeWindows` is set. Window discovery runs alongside the screen
- * grab, so callers that never show the overlay should skip it. Pure I/O and
- * image work (no GUI objects): safe on any thread.
+ * Discovers every active monitor (via direct Hyprland IPC socket, falling back
+ * to `hyprctl monitors -j`). Populates `allMonitors` and `focusedName`.
  */
-[[nodiscard]] bool captureMonitorPixels(const MonitorInfo &monitor,
-                                        CaptureData &capture,
-                                        bool includeWindows, QString &error);
+[[nodiscard]] bool probeMonitors(QVector<MonitorInfo> &allMonitors,
+                                 QString &focusedName, QString &error,
+                                 int timeoutMs = 10000);
+/**
+ * Discovers all monitors and selects the initial target monitor (the monitor
+ * under the pointer when `preferCursor` is true and cursor position is known,
+ * otherwise the focused monitor).
+ */
+[[nodiscard]] bool probeTargetMonitor(MonitorInfo &target,
+                                      QVector<MonitorInfo> &allMonitors,
+                                      QString &error, bool preferCursor = true,
+                                      int timeoutMs = 10000,
+                                      QPoint *cursorOut = nullptr);
+/** Queries the compositor cursor position in global layout coordinates via
+ *  direct Hyprland IPC socket (~0.2 ms). Returns false when unavailable. */
+[[nodiscard]] bool probeCursorPosition(QPoint &pos, int timeoutMs = 500);
+/** Queries Hyprland's client window list JSON via direct socket or hyprctl. */
+[[nodiscard]] QByteArray fetchClientsJson(int timeoutMs = 10000);
+/**
+ * Captures the monitor's pixels onto the given monitor, and its window list
+ * when `includeWindows` is set. When `prefetchedClientsJson` is provided, its
+ * bytes are reused without querying Hyprland again. Pure I/O and image work
+ * (no GUI objects): safe on any thread.
+ */
+[[nodiscard]] bool
+captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
+                     bool includeWindows, QString &error,
+                     const QByteArray *prefetchedClientsJson = nullptr);
 /** Convenience: probes the focused monitor, then captures its pixels. */
 [[nodiscard]] bool captureFocusedMonitor(CaptureData &capture,
                                          bool includeWindows, QString &error);

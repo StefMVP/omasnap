@@ -8,6 +8,7 @@
  * stderr. Disabled runs pay only one cached boolean check per trace point.
  */
 [[nodiscard]] bool startupTimingEnabled();
+void startupTimingReset(bool enabled);
 void startupTimingMark(const char *label);
 
 class StartupTimingScope final {

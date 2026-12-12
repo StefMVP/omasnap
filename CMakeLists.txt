@@ -29,7 +29,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(PkgConfig REQUIRED)
-find_package(Qt6 6.8 REQUIRED COMPONENTS Concurrent Core Gui Test Widgets)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Concurrent Core DBus Gui Test Widgets)
 find_package(LayerShellQt REQUIRED)
 pkg_check_modules(WaylandClient REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(Libdeflate REQUIRED IMPORTED_TARGET libdeflate)
@@ -111,12 +111,17 @@ target_compile_options(omasnap_core PUBLIC -Wall -Wextra -Wpedantic)
 target_link_libraries(omasnap_core PUBLIC
   Qt6::Concurrent
   Qt6::Core
+  Qt6::DBus
   Qt6::Gui
   Qt6::Widgets
   LayerShellQt::Interface
   PkgConfig::WaylandClient
   PkgConfig::Libdeflate
 )
+
+add_executable(omasnap-trigger src/trigger.c)
+set_target_properties(omasnap-trigger PROPERTIES AUTOMOC OFF LINKER_LANGUAGE C)
+target_compile_options(omasnap-trigger PRIVATE -O2 -Wall -Wextra)
 
 qt_add_executable(omasnap src/main.cpp)
 target_compile_definitions(omasnap PRIVATE OMASNAP_VERSION="${OMASNAP_VERSION}")
@@ -147,7 +152,7 @@ endif()
 add_executable(stitch-replay src/stitch-replay.cpp)
 target_link_libraries(stitch-replay PRIVATE omasnap_core)
 
-install(TARGETS omasnap
+install(TARGETS omasnap omasnap-trigger
   RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
 install(FILES assets/OFL.txt

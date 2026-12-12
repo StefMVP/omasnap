@@ -61,9 +61,13 @@ struct ChromeTheme {
 /// Shared paint values. No file access or initialization in the paint path.
 [[nodiscard]] const ChromeTheme &chromeTheme();
 [[nodiscard]] QColor chromeAlpha(QColor color, int alpha);
-/// Called once by main; workers load the palette and watch live theme changes.
-/// An explicit directory also allows isolated theme integration tests.
+/// Called once by main; loads the initial palette synchronously so the first
+/// overlay paint uses the real theme without a second backdrop rebuild, then
+/// watches live theme changes asynchronously.
 void initializeChromeTheme(const QString &directory = chromeThemeDirectory());
+/// Applies the application QToolTip/QPlainTextEdit/QFileDialog stylesheet on
+/// demand so Select-phase startup does not instantiate QStyleSheetStyle.
+void ensureChromeStyleSheet();
 
 class ChromeThemeWatcher final : public QObject {
   Q_OBJECT

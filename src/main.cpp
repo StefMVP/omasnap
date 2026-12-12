@@ -8,6 +8,7 @@
 #include "output-config.hpp"
 #include "overlay-chrome.hpp"
 #include "overlay-dismissal.hpp"
+#include "overlay-layer.hpp"
 #include "pin.hpp"
 #include "pin-file.hpp"
 #include "recent-snaps.hpp"
@@ -32,17 +33,26 @@
 #include <QCommandLineParser>
 #include <QDir>
 #include <QFile>
+#include <QFontMetrics>
 #include <QGuiApplication>
 #include <QLockFile>
+#include <QScopeGuard>
 #include <QScreen>
 #include <QSocketNotifier>
+#include <QThread>
 #include <QUrl>
 #include <QWindow>
 
-#include <csignal>
-#include <optional>
 #include <cerrno>
+#include <csignal>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -124,6 +134,347 @@ QByteArray hyprctlOutput(const QStringList &arguments) {
   return process.readAllStandardOutput();
 }
 
+bool readExact(int fd, void *buf, std::size_t len, int timeoutMs) {
+  auto *out = static_cast<unsigned char *>(buf);
+  std::size_t got = 0;
+  while (got < len) {
+    pollfd pfd{fd, POLLIN, 0};
+    const int rc = ::poll(&pfd, 1, timeoutMs);
+    if (rc <= 0)
+      return false;
+    const ssize_t n = ::read(fd, out + got, len - got);
+    if (n > 0) {
+      got += static_cast<std::size_t>(n);
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+void writeReplyByte(int fd, char code) {
+  ssize_t r = 0;
+  do {
+    r = ::write(fd, &code, 1);
+  } while (r < 0 && errno == EINTR);
+}
+
+bool isCaptureModeKeyword(const QString &value) {
+  return value == QStringLiteral("smart") ||
+         value == QStringLiteral("region") ||
+         value == QStringLiteral("window") ||
+         value == QStringLiteral("windows") ||
+         value == QStringLiteral("fullscreen") ||
+         value == QStringLiteral("scroll");
+}
+
+int runDaemon(QApplication &application, const QString &runtime) {
+  QLockFile daemonLock(
+      QDir(runtime).filePath(QStringLiteral("omasnap.daemon.lock")));
+  daemonLock.setStaleLockTime(0);
+  if (!daemonLock.tryLock(0)) {
+    qCritical() << "Another omasnap daemon is already running";
+    return 1;
+  }
+
+  // Pre-warm bundled fonts and FontConfig matches once at daemon startup so
+  // every triggered capture pays 0 ms for font loading.
+  static_cast<void>(loadCaptureFonts());
+  static_cast<void>(QFontMetrics(chromeMonoFont(12, true))
+                        .horizontalAdvance(QStringLiteral("1920 × 1080")));
+  static_cast<void>(
+      QFontMetrics(chromeFont(13)).horizontalAdvance(QStringLiteral("Shortcuts")));
+
+  const QString sockPath =
+      QDir(runtime).filePath(QStringLiteral("daemon.sock"));
+  const QByteArray encoded = QFile::encodeName(sockPath);
+  sockaddr_un addr{};
+  if (encoded.isEmpty() ||
+      static_cast<std::size_t>(encoded.size()) >= sizeof(addr.sun_path)) {
+    qCritical() << "Daemon socket path is too long";
+    return 1;
+  }
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, encoded.constData(),
+              static_cast<std::size_t>(encoded.size()) + 1);
+
+  const int listenFd =
+      ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (listenFd < 0) {
+    qCritical("Could not create daemon socket: %s", std::strerror(errno));
+    return 1;
+  }
+  ::unlink(addr.sun_path);
+  if (::bind(listenFd, reinterpret_cast<const sockaddr *>(&addr),
+             sizeof(addr)) != 0 ||
+      ::chmod(addr.sun_path, 0600) != 0 || ::listen(listenFd, 16) != 0) {
+    qCritical("Could not listen on daemon socket: %s", std::strerror(errno));
+    ::close(listenFd);
+    ::unlink(addr.sun_path);
+    return 1;
+  }
+  const auto cleanupSocket = qScopeGuard([listenFd, sockPath] {
+    ::close(listenFd);
+    QFile::remove(sockPath);
+  });
+
+  application.setQuitOnLastWindowClosed(false);
+  const QByteArray baseShotDir = qgetenv("OMASNAP_SCREENSHOT_DIR");
+  const QByteArray baseNotify = qgetenv("OMASNAP_NOTIFY");
+
+  std::unique_ptr<CaptureEditor> activeEditor;
+  std::unique_ptr<OverlayDismissal> activeDismissal;
+
+  QSocketNotifier notifier(listenFd, QSocketNotifier::Read);
+  QObject::connect(&notifier, &QSocketNotifier::activated, &application, [&] {
+    for (;;) {
+      const int client =
+          ::accept4(listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+      if (client < 0)
+        break;
+      const auto closeClient = qScopeGuard([client] { ::close(client); });
+
+      uint32_t payloadLen = 0;
+      if (!readExact(client, &payloadLen, sizeof(payloadLen), 200) ||
+          payloadLen > 65536) {
+        writeReplyByte(client, 'F');
+        continue;
+      }
+      QByteArray payload(static_cast<qsizetype>(payloadLen), Qt::Uninitialized);
+      if (payloadLen > 0 &&
+          !readExact(client, payload.data(), payloadLen, 200)) {
+        writeReplyByte(client, 'F');
+        continue;
+      }
+
+      bool profile = false;
+      QByteArray reqShotDir;
+      QStringList reqArgs{QStringLiteral("omasnap")};
+      qsizetype pos = 0;
+      while (pos < payload.size()) {
+        const qsizetype end = payload.indexOf('\0', pos);
+        const QByteArray token =
+            end < 0 ? payload.mid(pos) : payload.mid(pos, end - pos);
+        pos = end < 0 ? payload.size() : end + 1;
+        if (token.startsWith('\x01')) {
+          if (token == "\x01PROFILE=1")
+            profile = true;
+          else if (token.startsWith("\x01SHOT_DIR="))
+            reqShotDir = token.mid(10);
+        } else {
+          reqArgs.push_back(QString::fromLocal8Bit(token));
+        }
+      }
+
+      QCommandLineParser reqParser;
+      configureCaptureCommandLine(reqParser);
+      if (!reqParser.parse(reqArgs) ||
+          reqParser.isSet(QStringLiteral("help")) ||
+          reqParser.isSet(QStringLiteral("version")) ||
+          reqParser.isSet(QStringLiteral("daemon")) ||
+          reqParser.isSet(QStringLiteral("pin")) ||
+          reqParser.isSet(QStringLiteral("preview")) ||
+          reqParser.isSet(QStringLiteral("clipboard")) ||
+          reqParser.isSet(QStringLiteral("recent")) ||
+          !reqParser.value(QStringLiteral("file")).isEmpty()) {
+        writeReplyByte(client, 'F');
+        continue;
+      }
+      const QStringList positional = reqParser.positionalArguments();
+      if (positional.size() > 1 ||
+          (!positional.isEmpty() &&
+           !resolveLocalImagePath(positional.first()).isEmpty())) {
+        writeReplyByte(client, 'F');
+        continue;
+      }
+
+      // Toggle off an already-open capture overlay immediately.
+      if (activeEditor) {
+        activeEditor->close();
+        writeReplyByte(client, '0');
+        continue;
+      }
+
+      startupTimingReset(profile);
+      startupTimingMark("daemon request received");
+
+      if (reqParser.isSet(QStringLiteral("notify")))
+        qputenv("OMASNAP_NOTIFY", "1");
+      else if (baseNotify.isEmpty())
+        qunsetenv("OMASNAP_NOTIFY");
+      else
+        qputenv("OMASNAP_NOTIFY", baseNotify);
+
+      if (!reqShotDir.isEmpty())
+        qputenv("OMASNAP_SCREENSHOT_DIR", reqShotDir);
+      else if (baseShotDir.isEmpty())
+        qunsetenv("OMASNAP_SCREENSHOT_DIR");
+      else
+        qputenv("OMASNAP_SCREENSHOT_DIR", baseShotDir);
+
+      const QString editorModeArg =
+          reqParser.value(QStringLiteral("editor")).trimmed().toLower();
+      if (!editorModeArg.isEmpty() &&
+          editorModeArg != QStringLiteral("window") &&
+          editorModeArg != QStringLiteral("overlay")) {
+        writeReplyByte(client, 'F');
+        continue;
+      }
+      const bool editorWindowMode =
+          editorModeArg == QStringLiteral("window") ||
+          (editorModeArg.isEmpty() && loadEditorWindowMode(defaultConfigPath()));
+
+      QuickOutputMode quickOutputMode = QuickOutputMode::None;
+      if (reqParser.isSet(QStringLiteral("copy")) &&
+          reqParser.isSet(QStringLiteral("save")))
+        quickOutputMode = QuickOutputMode::Both;
+      else if (reqParser.isSet(QStringLiteral("copy")))
+        quickOutputMode = QuickOutputMode::Copy;
+      else if (reqParser.isSet(QStringLiteral("save")))
+        quickOutputMode = QuickOutputMode::Save;
+      if (quickOutputMode == QuickOutputMode::None &&
+          !reqParser.isSet(QStringLiteral("editor")))
+        quickOutputMode = QuickOutputMode::CopyAndPreview;
+
+      CaptureEditor::CaptureMode captureMode =
+          CaptureEditor::CaptureMode::Smart;
+      if (reqParser.isSet(QStringLiteral("capture-fullscreen")))
+        captureMode = CaptureEditor::CaptureMode::Fullscreen;
+      else if (reqParser.isSet(QStringLiteral("capture-window")))
+        captureMode = CaptureEditor::CaptureMode::Window;
+      else if (reqParser.isSet(QStringLiteral("scroll")))
+        captureMode = CaptureEditor::CaptureMode::Scroll;
+      else if (reqParser.isSet(QStringLiteral("capture-region")))
+        captureMode = CaptureEditor::CaptureMode::Region;
+      if (!positional.isEmpty()) {
+        const QString mode = positional.first();
+        if (mode == QStringLiteral("fullscreen"))
+          captureMode = CaptureEditor::CaptureMode::Fullscreen;
+        else if (mode == QStringLiteral("windows") ||
+                 mode == QStringLiteral("window"))
+          captureMode = CaptureEditor::CaptureMode::Window;
+        else if (mode == QStringLiteral("smart"))
+          captureMode = CaptureEditor::CaptureMode::Smart;
+        else if (mode == QStringLiteral("region"))
+          captureMode = CaptureEditor::CaptureMode::Region;
+        else if (mode == QStringLiteral("scroll"))
+          captureMode = CaptureEditor::CaptureMode::Scroll;
+        else {
+          writeReplyByte(client, 'F');
+          continue;
+        }
+      }
+
+      CaptureData capture;
+      QVector<MonitorInfo> allMonitors;
+      QPoint initialCursor;
+      QString error;
+      if (!probeTargetMonitor(capture.monitor, allMonitors, error, true, 10000,
+                              &initialCursor)) {
+        qCritical().noquote() << error;
+        sendCaptureNotification(
+            QStringLiteral("Screenshot failed: %1").arg(error));
+        writeReplyByte(client, '1');
+        continue;
+      }
+      startupTimingMark("focused monitor probed");
+
+      const bool instantFullscreenOutput =
+          captureMode == CaptureEditor::CaptureMode::Fullscreen &&
+          quickOutputMode != QuickOutputMode::None &&
+          quickOutputMode != QuickOutputMode::CopyAndPreview;
+      const QByteArray clientsJson =
+          instantFullscreenOutput ? QByteArray{} : fetchClientsJson(5000);
+      if (!captureMonitorPixels(
+              capture.monitor, capture, !instantFullscreenOutput, error,
+              clientsJson.isEmpty() ? nullptr : &clientsJson)) {
+        qCritical().noquote() << error;
+        sendCaptureNotification(
+            QStringLiteral("Screenshot failed: %1").arg(error));
+        writeReplyByte(client, '1');
+        continue;
+      }
+      startupTimingMark("monitor pixels captured");
+
+      if (instantFullscreenOutput) {
+        QString outputError;
+        const QSize expectedSize(
+            qRound(capture.previewSize.width() * capture.monitor.scale),
+            qRound(capture.previewSize.height() * capture.monitor.scale));
+        const QImage output =
+            capture.monitor.scale <= 1.0 || capture.source.size() == expectedSize
+                ? capture.source
+                : renderCapture(capture, QRectF(QPointF(), capture.previewSize),
+                                {}, BackgroundStyle::None);
+        const bool ok =
+            quickOutput(output, quickOutputMode, outputError, capture.previewSize);
+        if (!ok)
+          qCritical().noquote() << outputError;
+        writeReplyByte(client, ok ? '0' : '1');
+        continue;
+      }
+
+      QScreen *targetScreen = QGuiApplication::primaryScreen();
+      for (QScreen *screen : QGuiApplication::screens()) {
+        if (screen->name() == capture.monitor.name) {
+          targetScreen = screen;
+          break;
+        }
+      }
+      if (!targetScreen) {
+        writeReplyByte(client, '1');
+        continue;
+      }
+
+      activeEditor = std::make_unique<CaptureEditor>(
+          std::move(capture), captureMode, quickOutputMode, OperationLog{},
+          nullptr, editorWindowMode);
+      activeEditor->setOtherMonitors(allMonitors, clientsJson);
+      activeEditor->setInitialGlobalCursor(initialCursor);
+      startupTimingMark("CaptureEditor constructed");
+      activeEditor->setScreen(targetScreen);
+      LayerShellQt::Window *layerWindow =
+          configureOverlayLayer(*activeEditor, targetScreen, true);
+      if (!layerWindow) {
+        activeEditor.reset();
+        writeReplyByte(client, '1');
+        continue;
+      }
+      activeEditor->setLayerWindow(layerWindow);
+      activeEditor->syncRefreshRate(targetScreen);
+      activeDismissal = std::make_unique<OverlayDismissal>(*activeEditor);
+      QObject::connect(
+          activeEditor.get(), &CaptureEditor::sessionFinished, &application,
+          [&activeEditor, &activeDismissal] {
+            activeDismissal.reset();
+            if (activeEditor) {
+              activeEditor->hide();
+              finishSavingStateMarkers();
+              CaptureEditor *retiring = activeEditor.release();
+              retiring->deleteLater();
+            }
+          });
+      startupTimingMark("layer surface configured");
+      activeEditor->show();
+      activeEditor->setFocus(Qt::ActiveWindowFocusReason);
+      startupTimingMark("show requested; entering event loop");
+      writeReplyByte(client, '0');
+    }
+  });
+
+  const int result = application.exec();
+  activeDismissal.reset();
+  if (activeEditor) {
+    activeEditor->hide();
+    finishSavingStateMarkers();
+    activeEditor.reset();
+  }
+  daemonLock.unlock();
+  return result;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -138,8 +489,78 @@ int main(int argc, char **argv) {
   QCommandLineParser startupParser;
   configureCaptureCommandLine(startupParser, true);
   const bool startupParsed = startupParser.parse(rawArguments);
-  const bool windowedEditorProcess = startupParsed &&
+  const bool daemonRequested =
+      startupParsed && startupParser.isSet(QStringLiteral("daemon"));
+  const bool windowedEditorProcess = startupParsed && !daemonRequested &&
       windowedEditorRequested(startupParser, loadEditorWindowMode(defaultConfigPath()));
+
+  // For cold live captures, overlap direct Hyprland socket + Wayland output
+  // capture on a worker thread with QApplication construction on the main thread.
+  const QStringList earlyPositional =
+      startupParsed ? startupParser.positionalArguments() : QStringList{};
+  const bool earlyLiveCapture =
+      startupParsed && !daemonRequested &&
+      !startupParser.isSet(QStringLiteral("help")) &&
+      !startupParser.isSet(QStringLiteral("version")) &&
+      !startupParser.isSet(QStringLiteral("pin")) &&
+      !startupParser.isSet(QStringLiteral("preview")) &&
+      !startupParser.isSet(QStringLiteral("clipboard")) &&
+      !startupParser.isSet(QStringLiteral("recent")) &&
+      startupParser.value(QStringLiteral("file")).isEmpty() &&
+      earlyPositional.size() <= 1 &&
+      (earlyPositional.isEmpty() || isCaptureModeKeyword(earlyPositional.first()));
+
+  const QString runtime = secureRuntimeDirectory();
+  std::unique_ptr<QLockFile> preLock;
+  bool earlyLockAcquired = false;
+  bool preCaptureStarted = false;
+  bool preCaptureOk = false;
+  CaptureData preCaptureData;
+  QVector<MonitorInfo> preAllMonitors;
+  QPoint preInitialCursor;
+  QByteArray preClientsJson;
+  QString preCaptureError;
+  std::thread preCaptureThread;
+  const auto joinPreCapture = qScopeGuard([&preCaptureThread] {
+    if (preCaptureThread.joinable())
+      preCaptureThread.join();
+  });
+
+  if (earlyLiveCapture && !runtime.isEmpty()) {
+    // If an overlay is already active (including inside --daemon), dismiss it
+    // without touching the screen or spawning a capture thread.
+    if (dismissActiveOverlay())
+      return 0;
+    preLock = std::make_unique<QLockFile>(
+        QDir(runtime).filePath(QStringLiteral("omasnap.instance")));
+    preLock->setStaleLockTime(0);
+    if (preLock->tryLock(0)) {
+      earlyLockAcquired = true;
+      const bool earlyFullscreen =
+          startupParser.isSet(QStringLiteral("capture-fullscreen")) ||
+          (!earlyPositional.isEmpty() &&
+           earlyPositional.first() == QStringLiteral("fullscreen"));
+      const bool earlyInstantFullscreen =
+          earlyFullscreen && (startupParser.isSet(QStringLiteral("copy")) ||
+                              startupParser.isSet(QStringLiteral("save")));
+      preCaptureStarted = true;
+      preCaptureThread = std::thread([&, includeWindows = !earlyInstantFullscreen] {
+        if (!probeTargetMonitor(preCaptureData.monitor, preAllMonitors,
+                                preCaptureError, true, 10000,
+                                &preInitialCursor))
+          return;
+        if (includeWindows)
+          preClientsJson = fetchClientsJson(5000);
+        preCaptureOk = captureMonitorPixels(
+            preCaptureData.monitor, preCaptureData, includeWindows,
+            preCaptureError,
+            preClientsJson.isEmpty() ? nullptr : &preClientsJson);
+      });
+    } else {
+      preLock.reset();
+    }
+  }
+
   // Window::get below gives only the capture surface a layer-shell role.
   // Dialogs and pinned windows keep Qt's normal xdg-shell integration.
   qunsetenv("QT_WAYLAND_SHELL_INTEGRATION");
@@ -177,6 +598,14 @@ int main(int argc, char **argv) {
   // After parsing: --help and --version exit() inside process(), which skips
   // ~QApplication's wait for the theme loader thread and crashes its teardown.
   initializeChromeTheme();
+
+  if (parser.isSet(QStringLiteral("daemon"))) {
+    if (runtime.isEmpty()) {
+      qCritical() << "Could not create private runtime directory";
+      return 1;
+    }
+    return runDaemon(application, runtime);
+  }
 
   QString filePath = parser.value(QStringLiteral("file"));
   const bool clipboardInput = parser.isSet(QStringLiteral("clipboard"));
@@ -289,37 +718,56 @@ int main(int argc, char **argv) {
       !parser.isSet(QStringLiteral("editor")))
     quickOutputMode = QuickOutputMode::CopyAndPreview;
   startupTimingMark("options resolved");
-  if (!loadCaptureFonts())
+  // Annotation fonts (Neucha, JetBrains Mono, Inter Display) are loaded lazily
+  // after the first overlay paint or on first annotationTextFont() call, saving
+  // ~8.6 ms on the capture launch path.
+  if (editingImage && !loadCaptureFonts())
     return 1;
   startupTimingMark("capture font loaded");
   application.setQuitOnLastWindowClosed(true);
 
-  const QString runtime = secureRuntimeDirectory();
   startupTimingMark("runtime directory ready");
   if (runtime.isEmpty()) {
     qCritical() << "Could not create private runtime directory";
     return 1;
   }
-  QLockFile instanceLock(
-      QDir(runtime).filePath(QStringLiteral("omasnap.instance")));
-  // Every capture, quick output included, dismisses a running overlay instead
-  // of starting a second one: a late capture would otherwise photograph that overlay.
-  // Editing an image always takes over so the requested editor can open.
-  const InstanceLockResult lockResult = acquireInstanceLock(
-      instanceLock, editingImage ? InstanceMode::EditFile
-                                 : InstanceMode::Capture);
-  startupTimingMark("instance lock acquired");
-  if (lockResult.signalledPid != 0)
-    qInfo().noquote() << QStringLiteral("Asked the running omasnap (pid %1) to "
-                                        "quit")
-                             .arg(lockResult.signalledPid);
-  if (!lockResult.proceed) {
-    if (!lockResult.error.isEmpty())
-      qCritical().noquote() << lockResult.error;
-    return lockResult.exitCode;
+  if (editingImage) {
+    // Dismiss any daemon-owned overlay cleanly without terminating the daemon.
+    if (dismissActiveOverlay())
+      QThread::msleep(20);
   }
+  std::unique_ptr<QLockFile> ownedLock;
+  QLockFile *activeLock = nullptr;
+  if (earlyLockAcquired && preLock) {
+    activeLock = preLock.get();
+    startupTimingMark("instance lock acquired");
+  } else {
+    ownedLock = std::make_unique<QLockFile>(
+        QDir(runtime).filePath(QStringLiteral("omasnap.instance")));
+    // Every capture, quick output included, dismisses a running overlay instead
+    // of starting a second one: a late capture would otherwise photograph that overlay.
+    // Editing an image always takes over so the requested editor can open.
+    const InstanceLockResult lockResult = acquireInstanceLock(
+        *ownedLock, editingImage ? InstanceMode::EditFile
+                                 : InstanceMode::Capture);
+    startupTimingMark("instance lock acquired");
+    if (lockResult.signalledPid != 0)
+      qInfo().noquote() << QStringLiteral("Asked the running omasnap (pid %1) to "
+                                          "quit")
+                               .arg(lockResult.signalledPid);
+    if (!lockResult.proceed) {
+      if (!lockResult.error.isEmpty())
+        qCritical().noquote() << lockResult.error;
+      return lockResult.exitCode;
+    }
+    activeLock = ownedLock.get();
+  }
+  QLockFile &instanceLock = *activeLock;
 
   CaptureData capture;
+  QVector<MonitorInfo> allMonitors;
+  QPoint initialCursor;
+  QByteArray clientsJson;
   OperationLog restoredLog;
   QString error;
   std::shared_ptr<PinSnapshotFile> pinDocument;
@@ -335,6 +783,10 @@ int main(int argc, char **argv) {
       return 1;
     }
   }
+  const bool instantFullscreenOutput =
+      !editingImage && captureMode == CaptureEditor::CaptureMode::Fullscreen &&
+      quickOutputMode != QuickOutputMode::None &&
+      quickOutputMode != QuickOutputMode::CopyAndPreview;
   if (editingImage) {
     QImage image;
     QString inputName;
@@ -384,29 +836,42 @@ int main(int argc, char **argv) {
                              .arg(inputName)
                              .arg(image.width())
                              .arg(image.height());
-  } else if (!probeFocusedMonitor(capture.monitor, error)) {
-    qCritical().noquote() << error;
-    sendCaptureNotification(QStringLiteral("Screenshot failed: %1").arg(error));
-    return 1;
+    startupTimingMark("input image prepared");
+    startupTimingMark("pixel capture skipped");
+  } else if (preCaptureStarted) {
+    if (preCaptureThread.joinable())
+      preCaptureThread.join();
+    if (!preCaptureOk) {
+      qCritical().noquote() << preCaptureError;
+      sendCaptureNotification(
+          QStringLiteral("Screenshot failed: %1").arg(preCaptureError));
+      return 1;
+    }
+    capture = std::move(preCaptureData);
+    allMonitors = std::move(preAllMonitors);
+    initialCursor = preInitialCursor;
+    clientsJson = std::move(preClientsJson);
+    startupTimingMark("focused monitor probed");
+    startupTimingMark("monitor pixels captured");
+  } else {
+    if (!probeTargetMonitor(capture.monitor, allMonitors, error, true, 10000,
+                            &initialCursor)) {
+      qCritical().noquote() << error;
+      sendCaptureNotification(QStringLiteral("Screenshot failed: %1").arg(error));
+      return 1;
+    }
+    startupTimingMark("focused monitor probed");
+    if (!instantFullscreenOutput)
+      clientsJson = fetchClientsJson(5000);
+    if (!captureMonitorPixels(capture.monitor, capture, !instantFullscreenOutput,
+                              error,
+                              clientsJson.isEmpty() ? nullptr : &clientsJson)) {
+      qCritical().noquote() << error;
+      sendCaptureNotification(QStringLiteral("Screenshot failed: %1").arg(error));
+      return 1;
+    }
+    startupTimingMark("monitor pixels captured");
   }
-  startupTimingMark(editingImage ? "input image prepared"
-                                 : "focused monitor probed");
-
-  // Grab the output before the layer exists. ext-image-copy-capture waits for
-  // a composited frame, so mapping the dim overlay first photographs the veil.
-  const bool instantFullscreenOutput =
-      !editingImage && captureMode == CaptureEditor::CaptureMode::Fullscreen &&
-      quickOutputMode != QuickOutputMode::None &&
-      quickOutputMode != QuickOutputMode::CopyAndPreview;
-  if (!editingImage &&
-      !captureMonitorPixels(capture.monitor, capture,
-                            !instantFullscreenOutput, error)) {
-    qCritical().noquote() << error;
-    sendCaptureNotification(QStringLiteral("Screenshot failed: %1").arg(error));
-    return 1;
-  }
-  startupTimingMark(editingImage ? "pixel capture skipped"
-                                 : "monitor pixels captured");
 
   if (instantFullscreenOutput) {
     QString outputError;
@@ -446,6 +911,10 @@ int main(int argc, char **argv) {
   const QSize editingPreview = capture.previewSize;
   CaptureEditor editor(std::move(capture), captureMode, quickOutputMode,
                        restoredLog, nullptr, editorWindowMode && !editingImage);
+  if (!editingImage) {
+    editor.setOtherMonitors(allMonitors, clientsJson);
+    editor.setInitialGlobalCursor(initialCursor);
+  }
   editor.setPinDocument(std::move(pinDocument));
   if (reopenedRecent)
     editor.setEditingRecent(std::move(*reopenedRecent));
@@ -558,28 +1027,14 @@ int main(int argc, char **argv) {
     instanceLock.unlock();
     return result;
   }
-  editor.setGeometry(targetScreen->geometry());
-  editor.winId();
-  QWindow *window = editor.windowHandle();
-  LayerShellQt::Window *layerWindow = LayerShellQt::Window::get(window);
-  if (!window || !layerWindow) {
+  LayerShellQt::Window *layerWindow =
+      configureOverlayLayer(editor, targetScreen, true);
+  if (!layerWindow) {
     qCritical() << "Could not create capture overlay layer";
     return 1;
   }
-  layerWindow->setScope(QStringLiteral("omasnap"));
-  layerWindow->setScreen(targetScreen);
-  layerWindow->setLayer(LayerShellQt::Window::LayerOverlay);
-  LayerShellQt::Window::Anchors anchors;
-  anchors.setFlag(LayerShellQt::Window::AnchorTop);
-  anchors.setFlag(LayerShellQt::Window::AnchorBottom);
-  anchors.setFlag(LayerShellQt::Window::AnchorLeft);
-  anchors.setFlag(LayerShellQt::Window::AnchorRight);
-  layerWindow->setAnchors(anchors);
-  layerWindow->setExclusiveZone(-1);
-  layerWindow->setKeyboardInteractivity(
-      LayerShellQt::Window::KeyboardInteractivityExclusive);
-  layerWindow->setActivateOnShow(true);
   editor.setLayerWindow(layerWindow);
+  editor.syncRefreshRate(targetScreen);
   OverlayDismissal overlayDismissal(editor);
   startupTimingMark("layer surface configured");
   editor.show();

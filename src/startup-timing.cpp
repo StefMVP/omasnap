@@ -3,14 +3,25 @@
 
 #include <QByteArray>
 
+#include <atomic>
 #include <cstdio>
 #include <mutex>
 
 namespace {
 using Clock = std::chrono::steady_clock;
 
-const Clock::time_point &processEntryTime() {
-  static const Clock::time_point started = Clock::now();
+std::atomic<bool> &timingOverrideSet() {
+  static std::atomic<bool> set{false};
+  return set;
+}
+
+std::atomic<bool> &timingOverrideValue() {
+  static std::atomic<bool> value{false};
+  return value;
+}
+
+Clock::time_point &processEntryTime() {
+  static Clock::time_point started = Clock::now();
   return started;
 }
 
@@ -34,11 +45,20 @@ void printTiming(const char *kind, const char *label, Clock::time_point now,
 } // namespace
 
 bool startupTimingEnabled() {
+  if (timingOverrideSet().load(std::memory_order_relaxed))
+    return timingOverrideValue().load(std::memory_order_relaxed);
   static const bool enabled = [] {
     const QByteArray value = qgetenv("OMASNAP_PROFILE_STARTUP");
     return !value.isEmpty() && value != "0" && value.toLower() != "false";
   }();
   return enabled;
+}
+
+void startupTimingReset(bool enabled) {
+  std::lock_guard lock(outputMutex());
+  processEntryTime() = Clock::now();
+  timingOverrideValue().store(enabled, std::memory_order_relaxed);
+  timingOverrideSet().store(true, std::memory_order_relaxed);
 }
 
 void startupTimingMark(const char *label) {

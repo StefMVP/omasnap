@@ -145,6 +145,11 @@ void configureCaptureCommandLine(QCommandLineParser &parser, bool beforeQt) {
       QStringLiteral("Capture a scrolling region and stitch it into one tall "
                      "image, then copy it and show a timed preview."));
   parser.addOption(scrollOption);
+  const QCommandLineOption daemonOption(
+      QStringLiteral("daemon"),
+      QStringLiteral("Run as a resident background service woken by "
+                     "omasnap-trigger for low-latency captures."));
+  parser.addOption(daemonOption);
   parser.addPositionalArgument(
       QStringLiteral("target"),
       QStringLiteral("Capture mode (smart, region, windows, fullscreen, scroll) or the "

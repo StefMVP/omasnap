@@ -47,9 +47,12 @@ public:
   explicit RecentSnapWriter(QString recentId);
   ~RecentSnapWriter();
   /// Publish before removing replaced, then prune while holding the shelf lock.
+  /// When `encodedSourcePng` is given, its bytes are written directly instead
+  /// of re-encoding `source` as PNG.
   [[nodiscard]] bool record(const QImage &source, const OperationLog &log,
                             const QImage &rendered, QString &error,
-                            const RecentSnap *replaced = nullptr);
+                            const RecentSnap *replaced = nullptr,
+                            const QByteArray *encodedSourcePng = nullptr);
 
 private:
   QString recentId_;
@@ -63,7 +66,8 @@ private:
 /// the same log.recentId and prunes beyond the limit; never consumes live files.
 [[nodiscard]] bool recordRecentSnap(const QImage &source,
                                     const OperationLog &log,
-                                    const QImage &rendered, QString &error);
+                                    const QImage &rendered, QString &error,
+                                    const QByteArray *encodedSourcePng = nullptr);
 
 /// Worker-only. Waits for this capture's pending write, if any. A timeout is an
 /// error, not permission to replace its editable layers with flattened pixels.

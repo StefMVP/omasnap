@@ -601,6 +601,7 @@ public:
     // its own instead of first stretching it into a tile.
     setFixedSize(frame);
     setAttribute(Qt::WA_AlwaysShowToolTips, true);
+    ensureChromeStyleSheet();
     QToolTip::setFont(chromeFont(11));
     setMouseTracking(true);
     connect(&expiry_, &PinExpiry::opacityChanged, this, [this](qreal opacity) {

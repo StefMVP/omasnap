@@ -2,11 +2,16 @@
 #include "transform-smoke.hpp"
 
 #include "capture.hpp"
+#include "editor.hpp"
+#include "overlay-layer.hpp"
 #include "surface-capture-smoke.hpp"
 
+#include <QApplication>
 #include <QDir>
+#include <QEnterEvent>
 #include <QFile>
 #include <QImage>
+#include <QMouseEvent>
 #include <QTemporaryDir>
 #include <QVector>
 
@@ -139,6 +144,106 @@ bool runTransformSmoke(QString &error) {
       error = QStringLiteral("Captured Wayland buffer was not upright");
       return false;
     }
+  }
+
+  // Multi-monitor pointer-following smoke: crossing from DP-3 (x=400..800) onto
+  // HDMI-A-1 (x=0..400) via out-of-bounds motion (Hyprland 0.56.2) switches the
+  // active capture to HDMI-A-1; crossing back via MonitorVeil::pointerMoved
+  // (Hyprland 0.57+) switches back to DP-3. Also guards against Hyprland 0.56.2
+  // double-offset wl_pointer.enter coordinates on non-zero-origin monitors.
+  {
+    const QByteArray savedHyprSig = qgetenv("HYPRLAND_INSTANCE_SIGNATURE");
+    qunsetenv("HYPRLAND_INSTANCE_SIGNATURE");
+    const auto restoreHyprSig = [&savedHyprSig] {
+      if (!savedHyprSig.isEmpty())
+        qputenv("HYPRLAND_INSTANCE_SIGNATURE", savedHyprSig);
+    };
+
+    CaptureData rightMon;
+    rightMon.monitor.name = QStringLiteral("DP-3");
+    rightMon.monitor.geometry = QRect(400, 0, 400, 300);
+    rightMon.monitor.pixelSize = QSize(400, 300);
+    rightMon.monitor.scale = 1.0;
+    rightMon.previewSize = QSize(400, 300);
+    rightMon.source = QImage(400, 300, QImage::Format_RGB32);
+    rightMon.source.fill(QColor(QStringLiteral("#112233")));
+
+    CaptureData leftMon;
+    leftMon.monitor.name = QStringLiteral("HDMI-A-1");
+    leftMon.monitor.geometry = QRect(0, 0, 400, 300);
+    leftMon.monitor.pixelSize = QSize(400, 300);
+    leftMon.monitor.scale = 1.0;
+    leftMon.previewSize = QSize(400, 300);
+    leftMon.source = QImage(400, 300, QImage::Format_RGB32);
+    leftMon.source.fill(QColor(QStringLiteral("#cc4422")));
+
+    CaptureEditor multi(rightMon, CaptureEditor::CaptureMode::Smart);
+    multi.setSuppressSnapshots(true);
+    multi.setInitialGlobalCursor(QPoint(550, 150));
+    multi.resize(400, 300);
+    multi.show();
+    QApplication::processEvents();
+
+    // Attach synthetic veils before painting so a bogus initial enter event
+    // exercises retryMonitorMove() when veils finish painting.
+    MonitorVeil *leftVeil = multi.addMonitorVeilForTest(leftMon);
+    MonitorVeil *rightVeil = multi.addMonitorVeilForTest(rightMon);
+    leftVeil->resize(400, 300);
+    rightVeil->resize(400, 300);
+
+    // Hyprland 0.56.2 can subtract a non-zero monitor origin twice on the
+    // initial wl_pointer.enter, producing negative coordinates inside HDMI-A-1.
+    // This must be ignored and must not jump off DP-3.
+    QEnterEvent bogusEnter(QPointF(-250, 150), QPointF(150, 150),
+                           QPointF(150, 150));
+    QApplication::sendEvent(&multi, &bogusEnter);
+    static_cast<void>(leftVeil->grab());
+    static_cast<void>(rightVeil->grab());
+    QApplication::processEvents();
+    if (multi.captureData().monitor.name != QStringLiteral("DP-3")) {
+      error = QStringLiteral("Bogus double-offset wl_pointer.enter caused "
+                             "spurious jump to %1")
+                  .arg(multi.captureData().monitor.name);
+      multi.close();
+      restoreHyprSig();
+      return false;
+    }
+
+    // Hyprland 0.56.2 delivers negative local X when cursor moves left off DP-3.
+    QMouseEvent crossLeft(QEvent::MouseMove, QPointF(-100, 150),
+                          QPointF(300, 150), Qt::NoButton, Qt::NoButton,
+                          Qt::NoModifier);
+    QApplication::sendEvent(&multi, &crossLeft);
+    QApplication::processEvents();
+    if (multi.captureData().monitor.name != QStringLiteral("HDMI-A-1") ||
+        multi.captureData().source.pixelColor(10, 10) !=
+            QColor(QStringLiteral("#cc4422"))) {
+      error = QStringLiteral("Overlay did not follow pointer onto HDMI-A-1 "
+                             "(active=%1)")
+                  .arg(multi.captureData().monitor.name);
+      multi.close();
+      restoreHyprSig();
+      return false;
+    }
+
+    // Hyprland 0.57+ delivers pointer motion directly to the destination veil.
+    QMouseEvent crossRight(QEvent::MouseMove, QPointF(120, 140),
+                           QPointF(520, 140), Qt::NoButton, Qt::NoButton,
+                           Qt::NoModifier);
+    QApplication::sendEvent(rightVeil, &crossRight);
+    QApplication::processEvents();
+    if (multi.captureData().monitor.name != QStringLiteral("DP-3") ||
+        multi.captureData().source.pixelColor(10, 10) !=
+            QColor(QStringLiteral("#112233"))) {
+      error = QStringLiteral("Overlay did not follow veil pointer back to DP-3 "
+                             "(active=%1)")
+                  .arg(multi.captureData().monitor.name);
+      multi.close();
+      restoreHyprSig();
+      return false;
+    }
+    multi.close();
+    restoreHyprSig();
   }
   return true;
 }

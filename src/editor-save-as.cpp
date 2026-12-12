@@ -1,6 +1,7 @@
 /** @fileoverview Nonblocking Save As for overlay and windowed editors. */
 #include "editor.hpp"
 #include "capture.hpp"
+#include "chrome-theme.hpp"
 #include "overlay-chrome.hpp"
 #include "pin.hpp"
 #include "recent-snaps.hpp"
@@ -91,6 +92,7 @@ void CaptureEditor::saveAs() {
 }
 
 void CaptureEditor::showSaveAsDialog(const QString &suggested) {
+  ensureChromeStyleSheet();
   // A normal dialog cannot appear above an exclusive layer-shell overlay.
   // Keep it independent of that hidden widget so Wayland can map/focus it.
   auto *dialog = new QFileDialog(windowedPresentation_ ? this : nullptr,

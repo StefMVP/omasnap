@@ -156,7 +156,8 @@ RecentSnapWriter::~RecentSnapWriter() = default;
 
 bool RecentSnapWriter::record(const QImage &source, const OperationLog &log,
                               const QImage &rendered, QString &error,
-                              const RecentSnap *replaced) {
+                              const RecentSnap *replaced,
+                              const QByteArray *encodedSourcePng) {
   StartupTimingScope timing("record recent capture");
   if (!error_.isEmpty()) {
     error = error_;
@@ -181,9 +182,14 @@ bool RecentSnapWriter::record(const QImage &source, const OperationLog &log,
   // Keep the previous entry until its replacement is completely ready.
   QSaveFile sourceFile(snap.sourcePath);
   sourceFile.setDirectWriteFallback(false);
-  if (!sourceFile.open(QIODevice::WriteOnly) ||
-      !sourceFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner) ||
-      !writePng(source, sourceFile) || !sourceFile.commit()) {
+  const bool wroteSource =
+      sourceFile.open(QIODevice::WriteOnly) &&
+      sourceFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner) &&
+      (encodedSourcePng && !encodedSourcePng->isEmpty()
+           ? sourceFile.write(*encodedSourcePng) == encodedSourcePng->size()
+           : writePng(source, sourceFile)) &&
+      sourceFile.commit();
+  if (!wroteSource) {
     error = QStringLiteral("Could not write recent capture source: %1")
                 .arg(sourceFile.errorString());
     return false;
@@ -232,9 +238,10 @@ bool RecentSnapWriter::record(const QImage &source, const OperationLog &log,
 }
 
 bool recordRecentSnap(const QImage &source, const OperationLog &log,
-                      const QImage &rendered, QString &error) {
+                      const QImage &rendered, QString &error,
+                      const QByteArray *encodedSourcePng) {
   RecentSnapWriter writer(log.recentId);
-  return writer.record(source, log, rendered, error);
+  return writer.record(source, log, rendered, error, nullptr, encodedSourcePng);
 }
 
 void removeRecentSnap(const RecentSnap &snap) {

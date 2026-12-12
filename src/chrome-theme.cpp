@@ -35,6 +35,24 @@
 namespace {
 using Values = QHash<QString, QString>;
 QPointer<ChromeThemeWatcher> applicationTheme;
+bool styleSheetApplied = false;
+
+QStringList watchedThemePaths(const QString &directory) {
+  QStringList paths;
+  const QDir root(directory);
+  for (const auto &path :
+       {directory, root.filePath(QStringLiteral("colors.toml")),
+        root.filePath(QStringLiteral("shell.toml"))}) {
+    if (QFileInfo::exists(path))
+      paths.push_back(path);
+  }
+  QString parent = QFileInfo(directory).absolutePath();
+  while (!QFileInfo::exists(parent) &&
+         parent != QFileInfo(parent).absolutePath())
+    parent = QFileInfo(parent).absolutePath();
+  paths.push_back(parent);
+  return paths;
+}
 
 // Omarchy's color files use scalar assignments and section headers. Read just
 // that data subset, including inline comments and both TOML quote styles; no
@@ -191,18 +209,27 @@ QColor chromeAlpha(QColor color, int alpha) {
   return withAlpha(color, std::clamp(alpha, 0, 255) / 255.0);
 }
 
+void ensureChromeStyleSheet() {
+  if (!qApp)
+    return;
+  styleSheetApplied = true;
+  qApp->setStyleSheet(chromeTheme().tooltipStyleSheet() +
+                      chromeTheme().fileDialogStyleSheet());
+}
+
 void initializeChromeTheme(const QString &directory) {
   Q_ASSERT(!applicationTheme);
+  styleSheetApplied = false;
   applicationTheme = new ChromeThemeWatcher(directory, qApp);
   const auto apply = [] {
-    qApp->setStyleSheet(chromeTheme().tooltipStyleSheet() +
-                       chromeTheme().fileDialogStyleSheet());
+    if (styleSheetApplied && qApp)
+      qApp->setStyleSheet(chromeTheme().tooltipStyleSheet() +
+                          chromeTheme().fileDialogStyleSheet());
     for (QWidget *widget : QApplication::topLevelWidgets())
       widget->update();
   };
   QObject::connect(applicationTheme.data(), &ChromeThemeWatcher::changed, qApp,
                    apply);
-  apply();
 }
 
 QBrush ChromeThemeBorder::brush(const QRectF &bounds) const {
@@ -390,7 +417,12 @@ ChromeThemeWatcher::ChromeThemeWatcher(const QString &directory,
       emit changed();
     }
   });
-  reload();
+  // Load initial palette synchronously (~0.1 ms for two small TOML files) and
+  // arm watches immediately so the very first overlay paint uses the real
+  // theme instead of flashing the fallback and rebuilding the 8 MB backdrop.
+  theme_ = loadChromeTheme(directory_);
+  for (const auto &path : watchedThemePaths(directory_))
+    files_.addPath(path);
 }
 
 void ChromeThemeWatcher::reload() {
@@ -400,21 +432,6 @@ void ChromeThemeWatcher::reload() {
   }
   loading_ = true;
   loader_.setFuture(QtConcurrent::run([directory = directory_] {
-    Snapshot result{loadChromeTheme(directory), {}};
-    const QDir root(directory);
-    for (const auto &path :
-         {directory, root.filePath(QStringLiteral("colors.toml")),
-          root.filePath(QStringLiteral("shell.toml"))}) {
-      if (QFileInfo::exists(path))
-        result.paths.push_back(path);
-    }
-    // Keep a parent watch across an atomic directory replacement. If the
-    // theme has not been installed yet, watch its nearest existing ancestor.
-    QString parent = QFileInfo(directory).absolutePath();
-    while (!QFileInfo::exists(parent) &&
-           parent != QFileInfo(parent).absolutePath())
-      parent = QFileInfo(parent).absolutePath();
-    result.paths.push_back(parent);
-    return result;
+    return Snapshot{loadChromeTheme(directory), watchedThemePaths(directory)};
   }));
 }

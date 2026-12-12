@@ -11,6 +11,7 @@
 #include "eyedropper.hpp"
 #include "output-config.hpp"
 #include "overlay-chrome.hpp"
+#include "overlay-layer.hpp"
 #include "palette-config.hpp"
 #include "recent-snaps.hpp"
 #include "scroll-capture.hpp"
@@ -19,6 +20,7 @@
 #include "text-band.hpp"
 
 #include <QtConcurrent/QtConcurrentRun>
+#include <LayerShellQt/Window>
 
 #include <QApplication>
 #include <QUuid>
@@ -861,19 +863,29 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
   setWindowFlags(Qt::Window | Qt::FramelessWindowHint |
                  Qt::WindowStaysOnTopHint);
   setAttribute(Qt::WA_TranslucentBackground);
+  if (mode != CaptureMode::File && !capture_.source.isNull())
+    setAttribute(Qt::WA_OpaquePaintEvent);
   setFocusPolicy(Qt::StrongFocus);
   setMouseTracking(true);
   shortcutGuide_ = new ShortcutGuide(this);
 
+  QScreen *initialScreen = QGuiApplication::primaryScreen();
   for (QScreen *screen : QGuiApplication::screens()) {
     if (screen->name() == capture_.monitor.name) {
+      initialScreen = screen;
       setGeometry(screen->geometry());
       break;
     }
   }
-  if (geometry().isEmpty())
-    setGeometry(QGuiApplication::primaryScreen()->geometry());
-  cursor_ = mapFromGlobal(QCursor::pos());
+  if (geometry().isEmpty() && initialScreen)
+    setGeometry(initialScreen->geometry());
+  const QPoint rawCursor = QCursor::pos();
+  if (capture_.monitor.geometry.isValid() &&
+      capture_.monitor.geometry.contains(rawCursor)) {
+    cursor_ = QPointF(rawCursor - capture_.monitor.geometry.topLeft());
+  } else {
+    cursor_ = QRectF(rect()).center();
+  }
 
   // Constructing QPlainTextEdit initializes substantial style/layout state.
   // Keep it off the launch path; beginText() creates it on first use.
@@ -892,10 +904,10 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
           [this] { endNudgeRun(); });
 
   // Coalesce high-polling-rate pointer samples to one small damaged region per
-  // display frame. QWidget's backing store keeps everything outside that
-  // region; a 6K overlay must not repaint all 20 million pixels for a badge.
+  // display frame, paced to the active monitor's refresh rate (e.g. 4 ms on
+  // 240 Hz displays instead of a fixed 60 Hz cap).
   pointerRepaintTimer_.setSingleShot(true);
-  pointerRepaintTimer_.setInterval(16);
+  syncRefreshRate(initialScreen);
   connect(&pointerRepaintTimer_, &QTimer::timeout, this, [this] {
     const QRegion damage = std::exchange(pendingPointerDamage_, {});
     if (!damage.isEmpty())
@@ -976,12 +988,8 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
               update();
               return;
             }
-            capture_ = job.capture;
-            liveMonitor_ = capture_.monitor;
-            pristineSource_ = capture_.source;
-            pristineLogicalSize_ = capture_.previewSize;
-            cuts_.clear();
-            redactionBaseStale_ = true;
+            adoptScreen(job.capture);
+            setAttribute(Qt::WA_OpaquePaintEvent, !capture_.source.isNull());
             switch (pendingMode_) {
             case CaptureMode::Smart:
               smartMode_ = true;
@@ -1028,6 +1036,12 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
     }
     close();
   });
+
+  connect(&monitorsWatcher_, &QFutureWatcher<CaptureData>::resultReadyAt,
+          this, [this](int index) {
+            if (!veilsReleased_)
+              presentMonitorVeil(monitorsWatcher_.resultAt(index));
+          });
 
   captureMode_ = mode;
   smartMode_ = mode == CaptureMode::Smart;
@@ -1118,6 +1132,8 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
 
 CaptureEditor::~CaptureEditor() {
   cancelSaveAs();
+  releaseMonitorVeils();
+  monitorsWatcher_.waitForFinished();
   // Output completion closes the window before history compression finishes.
   // Drain those value-only workers after the surface has gone; main releases
   // the instance lock first so another capture cannot terminate this save.
@@ -3553,6 +3569,8 @@ void CaptureEditor::startCapture(CaptureMode mode, bool includeWindows) {
 
 void CaptureEditor::enterEdit(QString status) {
   phase_ = Phase::Edit;
+  releaseMonitorVeils();
+  setAttribute(Qt::WA_OpaquePaintEvent, false);
   tool_ = Tool::Select;
   refreshCanvasRect();
   viewZoom_ = 1.0;
@@ -3596,11 +3614,13 @@ void CaptureEditor::enterSelectedCapture(QString editStatus) {
 void CaptureEditor::enterExport() {
   if (selection_.isEmpty()) {
     phase_ = Phase::Select;
+    resumeMonitorMove();
     setStatus(QStringLiteral("Could not output an empty selection"));
     updatePointerCursor();
     return;
   }
   phase_ = Phase::Export;
+  releaseMonitorVeils();
   dragging_ = false;
   windowMode_ = false;
   updatePointerCursor();
@@ -3627,6 +3647,7 @@ void CaptureEditor::handleEscape() {
     }
     dragging_ = false;
     selection_ = {};
+    resumeMonitorMove();
     if (smartMode_)
       hoveredWindow_ = windowAt(cursor_);
     if (smartMode_)
@@ -3844,6 +3865,7 @@ Annotation CaptureEditor::draftTextAnnotation() const {
 
 void CaptureEditor::beginText(const QPointF &point, int annotationIndex,
                               int lineCapacity) {
+  ensureChromeStyleSheet();
   ensureTextEditor();
   editingAnnotation_ = annotationIndex;
   QString existingText;
@@ -4462,7 +4484,9 @@ void CaptureEditor::handleToolbar(const QString &action) {
 void CaptureEditor::closeEvent(QCloseEvent *event) {
   cancelSaveAs();
   if (!event->spontaneous()) {
+    releaseMonitorVeils();
     QWidget::closeEvent(event);
+    emit sessionFinished();
     return;
   }
   // A compositor close of the normal editor window must return its edits to
@@ -4916,6 +4940,13 @@ void CaptureEditor::enterEvent(QEnterEvent *event) {
   QWidget::enterEvent(event);
   if (phase_ != Phase::Select || dragging_)
     return;
+  // Hyprland 0.56.2 can subtract a non-zero monitor origin twice on the initial
+  // wl_pointer.enter for a layer surface (sending e.g. x=-1819 on DP-3 at
+  // x=1920). Ignore bogus out-of-bounds enter coordinates and keep the cursor
+  // seeded from j/cursorpos.
+  if (!QRectF(rect()).contains(event->position()))
+    return;
+  pointerSeen_ = true;
   const QRegion oldVisual = pointerMotionRegion(cursor_);
   const int oldHoveredWindow = hoveredWindow_;
   // The constructor runs before Wayland gives the overlay pointer focus.
@@ -5382,6 +5413,7 @@ void CaptureEditor::queuePointerRepaint(const QRegion &damage) {
 }
 
 void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
+  pointerSeen_ = true;
   if (panning_) {
     panView(event->position() - panAnchor_);
     panAnchor_ = event->position();
@@ -5389,9 +5421,35 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
   }
   LiveCanvas oldCanvas;
   const QRegion oldPointerVisual = pointerMotionRegion(cursor_, &oldCanvas);
+  // Hyprland 0.56.2 keeps pointer focus on this exclusive-keyboard surface
+  // across monitors, delivering motion past its edge when the cursor moves to
+  // another screen. Verify out-of-bounds motion against j/cursorpos (~0.2 ms)
+  // when available so compositor enter/offset bugs never trigger false jumps.
+  QPointF eventPos = event->position();
+  if (phase_ == Phase::Select && !dragging_ &&
+      !QRectF(rect()).contains(eventPos)) {
+    QPoint realGlobal;
+    if (probeCursorPosition(realGlobal, 100))
+      eventPos = QPointF(realGlobal - capture_.monitor.geometry.topLeft());
+    if (!QRectF(rect()).contains(eventPos)) {
+      QString target;
+      if (const MonitorVeil *veil = monitorVeilAt(eventPos))
+        target = veil->capture().monitor.name;
+      else
+        target = knownMonitorAt(eventPos);
+      if (!target.isEmpty() && target != capture_.monitor.name) {
+        cursor_ = eventPos;
+        queuePointerRepaint(oldPointerVisual | pointerMotionRegion(cursor_));
+        followPointerTo(target);
+        return;
+      }
+    }
+  } else if (!pendingMonitor_.isEmpty()) {
+    pendingMonitor_ = capture_.monitor.name;
+  }
   const QRectF oldSelection = selection_;
   const int oldHoveredWindow = hoveredWindow_;
-  cursor_ = event->position();
+  cursor_ = eventPos;
   if (phase_ == Phase::Export)
     return;
   if (capturePending_)
@@ -5749,6 +5807,7 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
       if (dragging_) {
         dragging_ = false;
         selection_ = {};
+        resumeMonitorMove();
         if (smartMode_)
           hoveredWindow_ = windowAt(cursor_);
         update();
@@ -5778,6 +5837,10 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
     return;
   }
   if (event->button() != Qt::LeftButton)
+    return;
+  // Past this surface's edge the press belongs to another monitor, never the
+  // start of a selection on this one.
+  if (phase_ == Phase::Select && !QRectF(rect()).contains(event->position()))
     return;
   cursor_ = event->position();
   endNudgeRun();
@@ -6143,6 +6206,7 @@ void CaptureEditor::mouseReleaseEvent(QMouseEvent *event) {
   if (phase_ == Phase::Select) {
     selection_ = normalizedSelection(dragStart_, event->position());
     dragging_ = false;
+    resumeMonitorMove();
     const qreal selectedArea = selection_.width() * selection_.height();
     if (smartMode_ && (selectedArea < 20.0 || selection_.width() < 2.0 ||
                        selection_.height() < 2.0)) {
@@ -6797,6 +6861,7 @@ void CaptureEditor::setScrollMode(bool enabled) {
     windowMode_ = false;
   dragging_ = false;
   selection_ = {};
+  resumeMonitorMove();
   hoveredWindow_ = -1;
   setStatus(enabled ? QStringLiteral("Drag to select a scrolling region · the "
                                      "page inside stays live")
@@ -6820,6 +6885,8 @@ void CaptureEditor::commitRegion(const QRectF &region,
 void CaptureEditor::startScrollCapture(const QRect &region) {
   if (scrollPanel_ || liveMonitor_.name.isEmpty())
     return;
+  releaseMonitorVeils();
+  setAttribute(Qt::WA_OpaquePaintEvent, false);
   phase_ = Phase::Select;
   scrollMode_ = true;
   windowMode_ = false;
@@ -6933,6 +7000,245 @@ void CaptureEditor::adoptImage(QImage image, OperationLog log, CaptureMode kind,
   snapshotPath_.clear();
   sourceWritten_ = false;
   enterSelectedCapture(status);
+}
+
+void CaptureEditor::setOtherMonitors(QVector<MonitorInfo> monitors,
+                                     QByteArray clientsJson) {
+  otherMonitors_.clear();
+  for (MonitorInfo &monitor : monitors) {
+    if (monitor.name != capture_.monitor.name)
+      otherMonitors_.push_back(std::move(monitor));
+  }
+  prefetchedClientsJson_ = std::move(clientsJson);
+}
+
+void CaptureEditor::setInitialGlobalCursor(const QPoint &globalPos) {
+  if (capture_.monitor.geometry.isValid() &&
+      capture_.monitor.geometry.contains(globalPos)) {
+    cursor_ = QPointF(globalPos - capture_.monitor.geometry.topLeft());
+    if (smartMode_ || windowMode_)
+      hoveredWindow_ = recentsOpen_ ? -1 : windowAt(cursor_);
+  }
+}
+
+void CaptureEditor::syncRefreshRate(QScreen *screen) {
+  const qreal hz = screen && screen->refreshRate() >= 30.0
+                       ? screen->refreshRate()
+                       : 60.0;
+  const int intervalMs =
+      std::clamp(static_cast<int>(std::floor(1000.0 / hz)), 2, 16);
+  pointerRepaintTimer_.setInterval(intervalMs);
+}
+
+void CaptureEditor::adoptScreen(CaptureData capture) {
+  capture_ = std::move(capture);
+  liveMonitor_ = capture_.monitor;
+  pristineSource_ = capture_.source;
+  pristineLogicalSize_ = capture_.previewSize;
+  cuts_.clear();
+  redactionBaseStale_ = true;
+}
+
+void CaptureEditor::offerOtherMonitors() {
+  if (monitorsOffered_ || !layer_ || windowedPresentation_ ||
+      phase_ != Phase::Select || !hasLiveScreen() || handedImage_ ||
+      capture_.source.isNull() || QGuiApplication::screens().size() < 2)
+    return;
+  monitorsOffered_ = true;
+  const QString current = capture_.monitor.name;
+  const QVector<MonitorInfo> knownOthers = otherMonitors_;
+  const QByteArray knownClients = prefetchedClientsJson_;
+  monitorsWatcher_.setFuture(QtConcurrent::run(
+      [current, knownOthers, knownClients](QPromise<CaptureData> &promise) {
+        QString error;
+        QVector<MonitorInfo> monitors = knownOthers;
+        if (monitors.isEmpty()) {
+          QString focused;
+          if (!probeMonitors(monitors, focused, error) && !error.isEmpty())
+            qWarning().noquote() << error;
+        }
+        const QByteArray clients =
+            knownClients.isEmpty() ? fetchClientsJson(5000) : knownClients;
+        const QByteArray *clientsPtr = clients.isEmpty() ? nullptr : &clients;
+        for (const MonitorInfo &monitor : monitors) {
+          if (promise.isCanceled())
+            return;
+          if (monitor.name == current)
+            continue;
+          CaptureData capture;
+          if (captureMonitorPixels(monitor, capture, true, error, clientsPtr))
+            promise.addResult(std::move(capture));
+          else
+            qWarning().noquote() << error;
+        }
+      }));
+}
+
+MonitorVeil *CaptureEditor::newMonitorVeil(CaptureData capture) {
+  auto *veil = new MonitorVeil(std::move(capture),
+                               chromeAlpha(chromeTheme().scrim, kBackdropDim));
+  const QString name = veil->capture().monitor.name;
+  const QPoint origin = veil->capture().monitor.geometry.topLeft();
+  connect(veil, &MonitorVeil::pointerMoved, this,
+          [this, name, origin](const QPointF &position) {
+            pointerSeen_ = true;
+            if (phase_ != Phase::Select || dragging_ || veilsReleased_)
+              return;
+            const QRegion oldPointer = pointerMotionRegion(cursor_);
+            cursor_ =
+                QPointF(origin - capture_.monitor.geometry.topLeft()) + position;
+            queuePointerRepaint(oldPointer | pointerMotionRegion(cursor_));
+            if (name != capture_.monitor.name || !pendingMonitor_.isEmpty())
+              followPointerTo(name);
+          });
+  connect(
+      veil, &MonitorVeil::firstPainted, this,
+      [this] { retryMonitorMove(); },
+      Qt::QueuedConnection);
+  return veil;
+}
+
+MonitorVeil *CaptureEditor::addMonitorVeilForTest(CaptureData capture) {
+  MonitorVeil *veil = newMonitorVeil(std::move(capture));
+  veil->setAttribute(Qt::WA_DontShowOnScreen);
+  veils_.push_back(veil);
+  return veil;
+}
+
+void CaptureEditor::presentMonitorVeil(CaptureData capture) {
+  MonitorVeil *veil = newMonitorVeil(std::move(capture));
+  if (!veil->present()) {
+    delete veil;
+    return;
+  }
+  veils_.push_back(veil);
+  if (pendingMonitor_ == veil->capture().monitor.name)
+    QTimer::singleShot(0, this, [this] { retryMonitorMove(); });
+}
+
+const MonitorVeil *CaptureEditor::monitorVeil(const QString &name) const {
+  for (MonitorVeil *veil : veils_) {
+    if (veil->capture().monitor.name == name)
+      return veil;
+  }
+  return nullptr;
+}
+
+const MonitorVeil *CaptureEditor::monitorVeilAt(const QPointF &point) const {
+  const QPointF global = QPointF(capture_.monitor.geometry.topLeft()) + point;
+  for (MonitorVeil *veil : veils_) {
+    if (QRectF(veil->capture().monitor.geometry).contains(global))
+      return veil;
+  }
+  return nullptr;
+}
+
+QString CaptureEditor::knownMonitorAt(const QPointF &point) const {
+  const QPointF global = QPointF(capture_.monitor.geometry.topLeft()) + point;
+  for (const MonitorInfo &monitor : otherMonitors_) {
+    if (QRectF(monitor.geometry).contains(global))
+      return monitor.name;
+  }
+  return {};
+}
+
+void CaptureEditor::followPointerTo(QString name) {
+  pendingMonitor_.clear();
+  if (veilsReleased_ || phase_ != Phase::Select || capturePending_ || busy_ ||
+      scrollPanel_ || handedImage_ || !hasLiveScreen())
+    return;
+  if (dragging_ || pendingSelectedCapture_) {
+    pendingMonitor_ = std::move(name);
+    return;
+  }
+  const MonitorVeil *target = monitorVeil(name);
+  if (!target) {
+    // Destination veil is still capturing; park the move until it lands.
+    pendingMonitor_ = std::move(name);
+    return;
+  }
+  const MonitorVeil *left = monitorVeil(capture_.monitor.name);
+  if (!left || !left->painted()) {
+    pendingMonitor_ = std::move(name);
+    if (!left)
+      presentMonitorVeil(capture_);
+    return;
+  }
+  moveToMonitor(target->capture());
+}
+
+void CaptureEditor::retryMonitorMove() {
+  if (phase_ != Phase::Select || veilsReleased_)
+    return;
+  if (!pendingMonitor_.isEmpty()) {
+    QString name = pendingMonitor_;
+    if (!dragging_ && !pendingSelectedCapture_) {
+      if (const MonitorVeil *latest = monitorVeilAt(cursor_))
+        name = latest->capture().monitor.name;
+      else if (const QString known = knownMonitorAt(cursor_); !known.isEmpty())
+        name = known;
+      else if (QRectF(rect()).contains(cursor_))
+        name = capture_.monitor.name;
+    }
+    followPointerTo(std::move(name));
+  } else if (pointerSeen_ && !dragging_ && !QRectF(rect()).contains(cursor_)) {
+    if (const MonitorVeil *latest = monitorVeilAt(cursor_))
+      followPointerTo(latest->capture().monitor.name);
+  }
+}
+
+void CaptureEditor::resumeMonitorMove() {
+  QTimer::singleShot(0, this, [this] { retryMonitorMove(); });
+}
+
+void CaptureEditor::moveToMonitor(CaptureData capture) {
+  QScreen *target = nullptr;
+  for (QScreen *screen : QGuiApplication::screens()) {
+    if (screen->name() == capture.monitor.name) {
+      target = screen;
+      break;
+    }
+  }
+  if (layer_ && !target) {
+    for (auto it = veils_.begin(); it != veils_.end();) {
+      const QString name = (*it)->capture().monitor.name;
+      if (name == capture.monitor.name || name == capture_.monitor.name) {
+        MonitorVeil *veil = *it;
+        it = veils_.erase(it);
+        veil->hide();
+        veil->deleteLater();
+      } else {
+        ++it;
+      }
+    }
+    return;
+  }
+  cursor_ += QPointF(capture_.monitor.geometry.topLeft() -
+                     capture.monitor.geometry.topLeft());
+  adoptScreen(std::move(capture));
+  selection_ = {};
+  hoveredWindow_ = -1;
+  setRecentsOpen(false);
+  if (target && layer_) {
+    hide();
+    setScreen(target);
+    layer_->setScreen(target);
+    setGeometry(target->geometry());
+    syncRefreshRate(target);
+    show();
+    setFocus(Qt::ActiveWindowFocusReason);
+  }
+  if (smartMode_ || windowMode_)
+    hoveredWindow_ = windowAt(cursor_);
+  updatePointerCursor();
+  update();
+}
+
+void CaptureEditor::releaseMonitorVeils() {
+  veilsReleased_ = true;
+  pendingMonitor_.clear();
+  monitorsWatcher_.cancel();
+  qDeleteAll(std::exchange(veils_, {}));
 }
 
 void CaptureEditor::returnToSelect() {
@@ -7313,11 +7619,6 @@ void CaptureEditor::paintSelect(QPainter &painter) {
     drawStatusPill(painter, rect(), status_);
     return;
   }
-  refreshBackdropCache();
-  {
-    StartupTimingScope timing("blit cached backdrop to overlay");
-    painter.drawPixmap(rect(), dimmedBackdrop_);
-  }
   const bool exporting = phase_ == Phase::Export;
 
   const bool smartWindow = smartMode_ && !dragging_ && hoveredWindow_ >= 0 &&
@@ -7330,22 +7631,40 @@ void CaptureEditor::paintSelect(QPainter &painter) {
       : targetWindow
           ? hoveredWindow_ >= 0 && hoveredWindow_ < capture_.windows.size()
           : smartFullscreen || !selection_.isEmpty();
+  QRectF previewHole;
+  QRectF destHole;
   if (haveHole) {
     const bool previewCoordinates =
         targetWindow || smartFullscreen ||
         (exporting && editedMode_ != CaptureMode::Region);
-    QRectF previewHole = selection_;
+    previewHole = selection_;
     if (targetWindow)
       previewHole = QRectF(capture_.windows.at(hoveredWindow_).rect);
     else if (smartFullscreen)
       previewHole = QRectF(QPointF(), capture_.previewSize);
     else if (!previewCoordinates)
       previewHole = mapWidgetToPreview(selection_);
-    const QRectF destHole = previewCoordinates
-                                ? mapPreviewToWidget(previewHole)
-                                : selection_;
+    destHole = previewCoordinates ? mapPreviewToWidget(previewHole) : selection_;
+  }
+  const bool holeCoversOverlay =
+      haveHole && destHole.toAlignedRect().contains(rect());
+  if (!holeCoversOverlay) {
+    refreshBackdropCache();
+    StartupTimingScope timing("blit cached backdrop to overlay");
+    if (haveHole && !destHole.isEmpty()) {
+      painter.save();
+      painter.setClipRegion(QRegion(rect()).subtracted(destHole.toAlignedRect()),
+                            Qt::IntersectClip);
+      painter.drawPixmap(rect(), dimmedBackdrop_);
+      painter.restore();
+    } else {
+      painter.drawPixmap(rect(), dimmedBackdrop_);
+    }
+  }
+  if (haveHole) {
     painter.save();
     painter.setClipRect(destHole, Qt::IntersectClip);
+    painter.setCompositionMode(QPainter::CompositionMode_Source);
     painter.drawImage(destHole, capture_.source, sourceRect(previewHole));
     painter.restore();
   }
@@ -8075,11 +8394,13 @@ bool CaptureEditor::shortcutGuideAllowed() const {
 }
 
 void CaptureEditor::paintEvent(QPaintEvent *event) {
-  const bool showGuide = shortcutGuideAllowed();
+  // Avoid triggering FontConfig font discovery in ShortcutGuide::setEntries()
+  // when the guide is collapsed (the default).
+  const bool showGuide = shortcutGuideAllowed() && shortcutGuide_->expanded();
   if (showGuide)
     shortcutGuide_->setEntries(phase_ == Phase::Edit ? editorHotkeyEntries()
                                                    : captureHotkeyEntries());
-  shortcutGuide_->setVisible(showGuide && shortcutGuide_->expanded());
+  shortcutGuide_->setVisible(showGuide);
   const bool firstPaint = !firstPaintReported_;
   if (firstPaint)
     startupTimingMark("first overlay paint started");
@@ -8104,8 +8425,10 @@ void CaptureEditor::paintEvent(QPaintEvent *event) {
   if (firstPaint) {
     firstPaintReported_ = true;
     startupTimingMark("first overlay paint completed");
-    QTimer::singleShot(0, this, [] {
+    QTimer::singleShot(0, this, [this] {
       startupTimingMark("event loop resumed after first paint");
+      offerOtherMonitors();
     });
+    QTimer::singleShot(10, this, [] { static_cast<void>(loadCaptureFonts()); });
   }
 }
