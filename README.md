@@ -1,6 +1,14 @@
 # Omasnap
 
-See the [releases](https://github.com/omacom/omasnap/releases) for what changed in each version.
+Fork of [omacom/omasnap](https://github.com/omacom/omasnap) (`v1.27.0`) adding multi-monitor pointer following, a warm daemon, and direct Hyprland IPC.
+
+## Changes in this fork
+
+- **Multi-monitor pointer following:** Starts on the monitor under the cursor and follows the pointer across displays without flashing the desktop. Builds on open upstream PR [#167](https://github.com/omacom/omasnap/pull/167) (`btsouth`), adding Hyprland 0.56.2 double-offset `wl_pointer.enter` protection, `j/cursorpos` cross-checking, and prefetched window lists.
+- **Instant capture trigger (~5.5x faster every shot):** Resident `--daemon` mode and a zero-dependency C `omasnap-trigger` client (`16.8 ms` median warm overlay paint vs `91.5 ms` stock), paired with direct Hyprland Unix socket IPC and startup paint optimizations. See [Warm daemon setup](#warm-daemon-setup).
+- **High-refresh overlay and faster save/notify:** Paces pointer repaints to the active monitor's refresh rate (removes the 60 Hz cap), encodes PNG once across clipboard, disk, and recents, and sends notifications in-process over `Qt6::DBus`.
+
+See upstream [releases](https://github.com/omacom/omasnap/releases) for base version history.
 
 A native Wayland screenshot and annotation overlay designed for Omarchy and Hyprland.
 It captures the focused monitor before mapping an exclusive layer-shell surface, so the
@@ -160,7 +168,46 @@ extensions; they do not install native executables or system packages.
 
 ### Building by hand
 
-The dependencies are the `depends` and `makedepends` in that PKGBUILD. `bin/build` builds into `build/`, so `build/omasnap` runs without installing, and `cmake --install build --prefix ~/.local` installs the binary, desktop entry, icon and font licenses under `~/.local`.
+The dependencies are the `depends` and `makedepends` in that PKGBUILD, plus `Qt6::DBus` (included in `qt6-base` on Arch). `bin/build` builds into `build/`, so `build/omasnap` runs without installing, and `cmake --install build --prefix ~/.local` installs `omasnap`, `omasnap-trigger`, the desktop entry, icon, and font licenses under `~/.local`.
+
+### Warm daemon setup
+
+To keep Qt, Wayland, and bundled fonts warm between captures, run `omasnap --daemon` as a systemd user service and bind your screenshot hotkeys to `omasnap-trigger`. If the daemon is not running, `omasnap-trigger` falls back to launching `omasnap` directly.
+
+Create `~/.config/systemd/user/omasnap-daemon.service`:
+
+```ini
+[Unit]
+Description=Resident Omasnap screenshot daemon
+After=graphical-session.target
+PartOf=graphical-session.target
+ConditionPathExists=%h/.local/bin/omasnap
+
+[Service]
+Type=simple
+UnsetEnvironment=__GLX_VENDOR_LIBRARY_NAME
+ExecStart=%h/.local/bin/omasnap --daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+Adjust `ConditionPathExists` and `ExecStart` if you installed `omasnap` outside `~/.local/bin`, then enable the service:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now omasnap-daemon.service
+```
+
+Point your Hyprland screenshot bindings at `omasnap-trigger` (it forwards all standard `omasnap` flags such as `--notify`, `--copy`, `--save`, or `scroll`):
+
+```lua
+o.bind("PRINT", "Screenshot", "omasnap-trigger")
+o.bind("F12", "Screenshot", "omasnap-trigger")
+o.bind("ALT + SHIFT + 4", "Screenshot", "omasnap-trigger")
+```
 
 ## CLI capture modes
 
